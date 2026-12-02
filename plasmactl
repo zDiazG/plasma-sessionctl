@@ -177,6 +177,15 @@ DISPLAY_RESOLUTION="${DISPLAY_RESOLUTION:-1920x1080}"
 DISPLAY_PORT_BASE="${DISPLAY_PORT_BASE:-47989}"
 WAIT_DISPLAY_OUTPUT="${WAIT_DISPLAY_OUTPUT:-15}"
 DISPLAY_ALLOW_PRIMARY_KMS="${DISPLAY_ALLOW_PRIMARY_KMS:-false}"
+# GPU that encodes each extra display (igpu|dgpu). The virtual output always
+# stays on the session compositor. `display gpu` overrides these per slot.
+DISPLAY1_GPU="${DISPLAY1_GPU:-dgpu}"
+DISPLAY2_GPU="${DISPLAY2_GPU:-igpu}"
+DISPLAY3_GPU="${DISPLAY3_GPU:-igpu}"
+DISPLAY4_GPU="${DISPLAY4_GPU:-dgpu}"
+DISPLAY_DEFAULT_SET="${DISPLAY_DEFAULT_SET:-1 2}"     # slots brought up by `display default`
+DISPLAY_GPU_TEMPORARY=false
+DISPLAY_USAGE="add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4] | gpu [<1-4> <igpu|dgpu|toggle>] | default [igpu|dgpu]"
 KRFB_VIRTUALMONITOR_BIN="${KRFB_VIRTUALMONITOR_BIN:-$(command -v krfb-virtualmonitor 2>/dev/null || echo /usr/bin/krfb-virtualmonitor)}"
 KSCREEN_DOCTOR_BIN="${KSCREEN_DOCTOR_BIN:-$(command -v kscreen-doctor 2>/dev/null || echo /usr/bin/kscreen-doctor)}"
 WAIT_KWIN="${WAIT_KWIN:-45}"
@@ -287,6 +296,7 @@ SESSION_ID_FILE="${STATE_DIR}/session.id"
 TARGET_DEVICE_FILE="${STATE_DIR}/plasma.device"
 WAYLAND_DISPLAY_FILE="${STATE_DIR}/wayland.display"
 SCOPE_STATE_FILE="${STATE_DIR}/scope-session.json"
+DISPLAY_GPU_FILE="${STATE_DIR}/display-gpu.json"
 LOCK_FILE="${STATE_DIR}/lock"
 START_LOG="${LOG_DIR}/start.log"
 STOP_LOG="${LOG_DIR}/stop.log"
@@ -2143,6 +2153,7 @@ _scope_load() {
             and (.value.port|type == "number") and (.value.resolution|type == "string" and test("^[0-9]+x[0-9]+$"))
             and (.value.output_invocation == null or (.value.output_invocation|type == "string" and test("^[a-f0-9]{32}$")))
             and (.value.sunshine_invocation == null or (.value.sunshine_invocation|type == "string" and test("^[a-f0-9]{32}$"))))))
+        and ((.display_gpu // {})|type == "object" and (to_entries|all((.key|test("^[1-4]$")) and (.value == "igpu" or .value == "dgpu"))))
         and (.sunshine == null or (.sunshine|type == "object"
             and (.role == "igpu" or .role == "dgpu")
             and (.profile == "normal" or .profile == "safe" or .profile == "performance")
@@ -2503,6 +2514,13 @@ _scope_start_transaction() {
         --arg scope "${scope}" --argjson before "${before}" --argjson baseline "${baseline}" \
         '{schema:1,phase:"starting",uid:$uid,boot:$boot,run:$run,sid:$sid,tty:$tty,gpu:$gpu,scope:$scope,units:{},baseline_active:$baseline,environment_before:$before}' > "${SCOPE_STATE_FILE}") || return 1
     SCOPE_ATTEMPT_RUN="${run}"
+    if [[ -n "${PLASMACTL_DISPLAY_GPU_CARRY:-}" ]]; then
+        if jq -e "${_DISPLAY_ROLE_MAP_OK}" <<< "${PLASMACTL_DISPLAY_GPU_CARRY}" >/dev/null 2>&1; then
+            _scope_update --argjson g "${PLASMACTL_DISPLAY_GPU_CARRY}" '.display_gpu = $g' || return 1
+        else
+            err "Ignoring malformed temporary display GPU choices carried by restart."
+        fi
+    fi
     _scope_activate_login "${sid}" || return 1
     launcher="$(command -v systemd-run)"
     pane="$(_run_as_user "${TMUX_BIN}" new-window -d -P -F '#{pane_id}' -t "${SESSION}" \
@@ -2596,9 +2614,71 @@ _scope_start() {
 # restricted helper as the primary service.
 
 _display_valid_index() { [[ "$1" =~ ^[1-4]$ ]]; }
-# Display 4 encodes on the discrete GPU. Its virtual output stays on the session
-# compositor, so only the Sunshine stream moves to the dGPU render node.
-_display_gpu_role() { if [[ "$1" == 4 ]]; then printf 'dgpu\n'; else printf 'igpu\n'; fi; }
+_display_valid_role() { [[ "$1" == igpu || "$1" == dgpu ]]; }
+
+# Role maps are {"<1-4>": "igpu|dgpu"} objects. The temporary map lives in the
+# scope record and dies with it; the persistent map lives in DISPLAY_GPU_FILE.
+_DISPLAY_ROLE_MAP_OK='type == "object" and (to_entries|all((.key|test("^[1-4]$")) and (.value == "igpu" or .value == "dgpu")))'
+DISPLAY_SCOPE_ACTIVE=false
+
+_display_persisted_roles() {
+    [[ -e "${DISPLAY_GPU_FILE}" || -L "${DISPLAY_GPU_FILE}" ]] || { printf '{}\n'; return 0; }
+    [[ -f "${DISPLAY_GPU_FILE}" && ! -L "${DISPLAY_GPU_FILE}" ]] &&
+        jq -ce "if (${_DISPLAY_ROLE_MAP_OK}) then . else error(\"bad\") end" "${DISPLAY_GPU_FILE}" 2>/dev/null || {
+        err "Display GPU choices in ${DISPLAY_GPU_FILE} are malformed; fix or delete the file."; return 1; }
+}
+
+_display_temporary_roles() {
+    [[ "${DISPLAY_SCOPE_ACTIVE}" == true ]] || { printf '{}\n'; return 0; }
+    jq -c '.display_gpu // {}' "${SCOPE_STATE_FILE}"
+}
+
+# Effective role: temporary choice, then persistent choice, then DISPLAY<N>_GPU.
+_display_gpu_source() {
+    local idx="$1" role var map
+    map="$(_display_temporary_roles)" || return 1
+    role="$(jq -r --arg i "${idx}" '.[$i] // empty' <<< "${map}")" || return 1
+    [[ -z "${role}" ]] || { printf '%s temporary\n' "${role}"; return 0; }
+    map="$(_display_persisted_roles)" || return 1
+    role="$(jq -r --arg i "${idx}" '.[$i] // empty' <<< "${map}")" || return 1
+    [[ -z "${role}" ]] || { printf '%s persistent\n' "${role}"; return 0; }
+    var="DISPLAY${idx}_GPU"; role="${!var:-igpu}"
+    _display_valid_role "${role}" || { err "${var} must be igpu or dgpu."; return 1; }
+    printf '%s config\n' "${role}"
+}
+_display_gpu_role() { local out; out="$(_display_gpu_source "$1")" || return 1; printf '%s\n' "${out%% *}"; }
+
+# Persist by default and drop a temporary choice for the slot, so the explicit
+# choice applies now. Temporary choices need a recorded activation.
+_display_set_role() {
+    local idx="$1" role="$2" temporary="$3" current tmp
+    if [[ "${temporary}" == true ]]; then
+        [[ "${DISPLAY_SCOPE_ACTIVE}" == true ]] || { err "A temporary display GPU needs a running managed execution."; return 1; }
+        _scope_update --arg i "${idx}" --arg r "${role}" '.display_gpu = ((.display_gpu // {}) + {($i): $r})'
+        return
+    fi
+    current="$(_display_persisted_roles)" || return 1
+    mkdir -p "${STATE_DIR}" || return 1
+    tmp="$(mktemp "${DISPLAY_GPU_FILE}.XXXXXX")" || return 1
+    jq --arg i "${idx}" --arg r "${role}" '. + {($i): $r}' <<< "${current}" > "${tmp}" && mv -f -- "${tmp}" "${DISPLAY_GPU_FILE}" || {
+        rm -f -- "${tmp}"; return 1; }
+    [[ "${DISPLAY_SCOPE_ACTIVE}" == true ]] || return 0
+    _scope_update --arg i "${idx}" \
+        'if .display_gpu then (.display_gpu |= del(.[$i])) | (if (.display_gpu|length) == 0 then del(.display_gpu) else . end) else . end'
+}
+
+# Profiles are operator-owned; a role change rewrites only adapter_name.
+_display_sync_adapter() {
+    local conf tmp
+    conf="$(_display_config "$1")"
+    [[ -f "${conf}" && ! -L "${conf}" ]] || return 1
+    grep -Fxq "adapter_name = $2" "${conf}" && return 0
+    tmp="$(mktemp "${SUNSHINE_CONFIG_DIR}/.plasmactl-display.XXXXXX")" || return 1
+    awk -v a="$2" '/^[[:space:]]*adapter_name[[:space:]]*=/ { if (!d) print "adapter_name = " a; d = 1; next } { print }
+        END { if (!d) print "adapter_name = " a }' "${conf}" > "${tmp}" &&
+        chmod --reference="${conf}" -- "${tmp}" && mv -f -- "${tmp}" "${conf}" || { rm -f -- "${tmp}"; return 1; }
+    log "Display $1 profile now encodes on $2."
+}
 _display_valid_resolution() {
     local width height
     [[ "$1" =~ ^([0-9]{3,5})x([0-9]{3,5})$ ]] || return 1
@@ -2980,9 +3060,10 @@ _display_add() {
     for port in $(_display_udp_ports "${idx}") ; do
         ! _udp_port_listening "${port}" || { err "UDP port ${port} is already in use; display ${idx} cannot start."; return 1; }
     done
-    gpu_role="$(_display_gpu_role "${idx}")"
+    gpu_role="$(_display_gpu_role "${idx}")" || return 1
     adapter="$(_display_adapter_for_role "${gpu_role}")" || { err "Cannot resolve the ${gpu_role} render node for display ${idx}."; return 1; }
     _display_prepare_config "${idx}" "${adapter}" || { err "Cannot publish the display ${idx} Sunshine profile."; return 1; }
+    _display_sync_adapter "${idx}" "${adapter}" || { err "Cannot point the display ${idx} profile at the ${gpu_role} render node."; return 1; }
     unit="$(_display_unit "${run}" "${idx}")"; srun="$(_display_sunshine_run "${run}" "${idx}")"
     name="$(_display_output_name "${idx}")"
     # Record intent before creating anything, so rollback can find the resources.
@@ -3068,9 +3149,9 @@ _display_list() {
         found=true
         out_state="$(_display_unit_state "$(jq -r --arg i "${idx}" '.displays[$i].output_unit' "${SCOPE_STATE_FILE}")")" || out_state=unknown
         if info="$(_display_sunshine_info "${idx}")"; then sun_state="$(jq -r '.state' <<< "${info}")"; else sun_state=unknown; fi
-        printf 'display %s: %s output=%s Sunshine=%s port=%s\n' "${idx}" \
+        printf 'display %s: %s output=%s Sunshine=%s port=%s gpu=%s\n' "${idx}" \
             "$(jq -r --arg i "${idx}" '.displays[$i].resolution' "${SCOPE_STATE_FILE}")" "${out_state}" "${sun_state}" \
-            "$(jq -r --arg i "${idx}" '.displays[$i].port' "${SCOPE_STATE_FILE}")"
+            "$(jq -r --arg i "${idx}" '.displays[$i].port' "${SCOPE_STATE_FILE}")" "$(_display_role "${idx}" 2>/dev/null || echo unknown)"
         local out_inv expected_out_inv info_ready
         expected_out_inv="$(jq -r --arg i "${idx}" '.displays[$i].output_invocation // empty' "${SCOPE_STATE_FILE}")"
         out_inv="$(_scope_property "$(_scope_unit "$(jq -r --arg i "${idx}" '.displays[$i].output_unit' "${SCOPE_STATE_FILE}")")" InvocationID 2>/dev/null || true)"
@@ -3081,18 +3162,87 @@ _display_list() {
     [[ "${found}" == true ]] || printf 'No extra displays are recorded.\n'
 }
 
+# Restart one recorded display at its recorded size, under the current role.
+_display_restart() {
+    local idx="$1" resolution
+    resolution="$(jq -r --arg i "${idx}" '.displays[$i].resolution' "${SCOPE_STATE_FILE}")" || return 1
+    _display_valid_resolution "${resolution}" || resolution="${DISPLAY_RESOLUTION}"
+    _display_teardown "${idx}" || return 1
+    _display_add "${idx}" "${resolution}"
+}
+
+_display_recorded() { [[ "${DISPLAY_SCOPE_ACTIVE}" == true ]] && jq -e --arg i "$1" '(.displays // {})[$i] != null' "${SCOPE_STATE_FILE}" >/dev/null; }
+
+_display_gpu_show() {
+    local idx out running
+    for idx in 1 2 3 4; do
+        out="$(_display_gpu_source "${idx}")" || return 1
+        running=""
+        _display_recorded "${idx}" && running=" (running on $(_display_role "${idx}" 2>/dev/null || echo unknown))"
+        printf 'display %s: %s from %s%s\n' "${idx}" "${out%% *}" "${out#* }" "${running}"
+    done
+}
+
+_display_gpu_change() {
+    local idx="$1" role="$2" current
+    _display_valid_index "${idx}" || { err "Display index must be 1-4."; return 2; }
+    if [[ "${role}" == toggle ]]; then
+        current="$(_display_gpu_role "${idx}")" || return 1
+        if [[ "${current}" == igpu ]]; then role=dgpu; else role=igpu; fi
+    fi
+    _display_valid_role "${role}" || { err "Display GPU must be igpu, dgpu or toggle."; return 2; }
+    _display_set_role "${idx}" "${role}" "${DISPLAY_GPU_TEMPORARY}" || return 1
+    log "Display ${idx} GPU: ${role} ($([[ "${DISPLAY_GPU_TEMPORARY}" == true ]] && echo 'this activation only' || echo persistent))."
+    if _display_recorded "${idx}" && [[ "$(_display_role "${idx}" 2>/dev/null)" != "${role}" ]]; then
+        log "Restarting display ${idx} on ${role}."
+        _display_restart "${idx}"
+    fi
+}
+
+_display_default() {
+    local role="$1" idx want have result=0
+    if [[ -n "${role}" ]]; then
+        _display_valid_role "${role}" || { err "Display 1 GPU must be igpu or dgpu."; return 2; }
+        _display_set_role 1 "${role}" "${DISPLAY_GPU_TEMPORARY}" || return 1
+    fi
+    for idx in ${DISPLAY_DEFAULT_SET}; do
+        _display_valid_index "${idx}" || { err "DISPLAY_DEFAULT_SET holds an invalid slot: ${idx}."; return 2; }
+        want="$(_display_gpu_role "${idx}")" || return 1
+        if _display_recorded "${idx}"; then
+            have="$(_display_role "${idx}" 2>/dev/null || true)"
+            if [[ "${have}" == "${want}" ]]; then log "Display ${idx} already runs on ${want}."; continue; fi
+            log "Display ${idx} runs on ${have:-unknown}; restarting on ${want}."
+            _display_restart "${idx}" || result=1
+        else
+            _display_add "${idx}" "${DISPLAY_RESOLUTION}" || result=1
+        fi
+    done
+    return "${result}"
+}
+
 cmd_display() {
     _LOG_CTX="display"
     local action="${1:-}" idx="${2:-}" resolution="${3:-${DISPLAY_RESOLUTION}}" taken
     DISPLAY_LIST_DEGRADED=false
-    case "${action}" in add|remove|list|firewall) ;; *) err "Usage: display add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]"; return 2 ;; esac
+    case "${action}" in add|remove|list|firewall|gpu|default) ;; *) err "Usage: display ${DISPLAY_USAGE}"; return 2 ;; esac
     [[ "${DISPLAY_PORT_BASE}" =~ ^[0-9]{4,5}$ ]] && (( 10#${DISPLAY_PORT_BASE} >= 1030 && 10#${DISPLAY_PORT_BASE} + 4021 <= 65535 )) || {
         err "DISPLAY_PORT_BASE must be a port between 1030 and 61514."; return 2; }
     acquire_lock || return 1
+    if [[ "${action}" == gpu && "${DISPLAY_GPU_TEMPORARY}" != true ]] && { [[ ! -f "${SCOPE_STATE_FILE}" || -L "${SCOPE_STATE_FILE}" ]] || _scope_stale_boot; }; then
+        # No live activation: show or persist a choice; it applies on the next add.
+        DISPLAY_SCOPE_ACTIVE=false
+        if [[ -z "${idx}" ]]; then _display_gpu_show; return; fi
+        _display_gpu_change "${idx}" "${3:-}"; return
+    fi
     [[ -f "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]] || { err "No managed execution is recorded."; return 1; }
     _scope_stale_boot && { err "Scope record belongs to a previous boot; run stop first."; return 1; }
     _scope_load || return 1
+    DISPLAY_SCOPE_ACTIVE=true
     case "${action}" in
+        gpu)
+            if [[ -z "${idx}" ]]; then _display_gpu_show; return; fi
+            _display_gpu_change "${idx}" "${3:-}" ;;
+        default) _display_default "${idx}" ;;
         add)
             if [[ -z "${idx}" ]]; then
                 for taken in 1 2 3; do
@@ -3307,10 +3457,14 @@ cmd_restart() {
     [[ -n "${PLASMA_GPU_OVERRIDE:-}" ]] && args+=("--gpu=${PLASMA_GPU_OVERRIDE}")
     [[ "${PLASMA_SESSION_BACKEND}" == legacy ]] || args+=("--session-backend=${PLASMA_SESSION_BACKEND}")
     # Stop uses the manifest, while --plasma-only is meaningful only on start.
+    # Temporary display GPU choices survive a restart, not a stop and start.
+    local carry=""
+    [[ -f "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]] &&
+        carry="$(jq -c '.display_gpu // empty' "${SCOPE_STATE_FILE}" 2>/dev/null || true)"
     "$0" "${args[@]}" stop || return $?
     sleep 2
     [[ "${PLASMA_ONLY}" != true ]] || args+=(--plasma-only)
-    "$0" "${args[@]}" start
+    PLASMACTL_DISPLAY_GPU_CARRY="${carry}" "$0" "${args[@]}" start
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4147,6 +4301,7 @@ Commands:
   restart         stop + start
   status          Health check all components
   display         Extra Moonlight displays (scope backend): add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]
+                  | gpu [<1-4> <igpu|dgpu|toggle>] | default [igpu|dgpu]  (--temporary: this activation only)
   doctor          Diagnose prerequisites
   detect-gpu      Show DRM device map and selected target
   session-check   Inspect login and systemd conflicts before a new execution
@@ -4193,6 +4348,7 @@ while [[ $# -gt 0 ]]; do
             case "${PLASMA_SESSION_BACKEND}" in legacy|systemd-scope) ;; *) echo "ERROR: invalid session backend" >&2; exit 2 ;; esac
             ;;
         --plasma-only) PLASMA_ONLY=true; SUNSHINE_SUPERVISE=false ;;
+        --temporary) DISPLAY_GPU_TEMPORARY=true ;;
         --gpu=*)
             PLASMA_GPU_OVERRIDE="${1#--gpu=}"
             case "${PLASMA_GPU_OVERRIDE}" in
@@ -4230,9 +4386,13 @@ _validate_cli_arguments() {
             return 2
         fi
     fi
+    if [[ "${DISPLAY_GPU_TEMPORARY}" == true ]]; then
+        [[ "${command}" == display && ( ( "${POSITIONAL[1]:-}" == gpu && "${count}" -eq 4 ) || ( "${POSITIONAL[1]:-}" == default && "${count}" -eq 3 ) ) ]] || {
+            echo "ERROR: --temporary applies only to 'display gpu <1-4> <role>' and 'display default <role>'" >&2; return 2; }
+    fi
     case "${command}" in
         display)
-            [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]" >&2; return 2; }
+            [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: ${DISPLAY_USAGE}" >&2; return 2; }
             ;;
         start|stop|restart|status|doctor|detect-gpu|session-check|headless-check|list|debug|cleanup|attach|sunshine-safe|sunshine-profiles|profiles|config-snapshot|config-template|sanity|confirm-igpu|confirm-dgpu|gpu-assert|--help|-h|help)
             [[ "${count}" -le 1 ]] || { echo "ERROR: '${command}' does not accept positional arguments" >&2; return 2; }
