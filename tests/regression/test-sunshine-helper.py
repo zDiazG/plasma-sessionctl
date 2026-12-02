@@ -69,12 +69,15 @@ class HelperArguments(unittest.TestCase):
         for stream in (1, 2, 3):
             args = ['start', f'{run}-s{stream}', 'igpu', 'login_1', 'wayland-1', f'display{stream}']
             self.assertEqual(helper.validate_args(args)[1], f'{run}-s{stream}')
+        self.assertEqual(helper.validate_args(['start', run + '-s4', 'dgpu', 'login_1', 'wayland-1', 'display4'])[1],
+                         run + '-s4')
         bad = [
             ['start', run + '-s1', 'igpu', 'login_1', 'wayland-1', 'display2'],
             ['start', run + '-s1', 'igpu', 'login_1', 'wayland-1', 'performance'],
             ['start', run, 'igpu', 'login_1', 'wayland-1', 'display1'],
             ['start', run + '-s0', 'igpu', 'login_1', 'wayland-1', 'display1'],
             ['start', run + '-s4', 'igpu', 'login_1', 'wayland-1', 'display1'],
+            ['start', run + '-s5', 'dgpu', 'login_1', 'wayland-1', 'display5'],
             ['start', run + '-s1;id', 'igpu', 'login_1', 'wayland-1', 'display1'],
             ['stop', run + '-s1', 'igpu', run + '-s1'],
         ]
@@ -209,6 +212,7 @@ class HelperLifecycle(unittest.TestCase):
         stream = self.run + '-s1'
         stream_unit = helper.unit_name(1234, 'igpu', stream)
         states = {self.unit: {'ActiveState': 'inactive', 'User': '1234'},
+                  helper.unit_name(1234, 'dgpu', self.run): {'ActiveState': 'inactive', 'User': '1234'},
                   stream_unit: dict(self.live)}
         helper.unit_properties.side_effect = lambda unit: dict(states[unit])
 
@@ -235,9 +239,31 @@ class HelperLifecycle(unittest.TestCase):
         self.assertFalse((self.runtime / f'1234-igpu-{stream}.env').exists())
         self.assertTrue((self.runtime / f'1234-igpu-{self.run}.env').is_file())
 
+    def test_display_four_runs_on_the_dgpu_unit_under_an_igpu_desktop(self):
+        stream = self.run + '-s4'
+        dgpu_stream = helper.unit_name(1234, 'dgpu', stream)
+        states = {self.unit: {'ActiveState': 'active', 'User': '1234', 'InvocationID': self.invocation},
+                  helper.unit_name(1234, 'dgpu', self.run): {'ActiveState': 'inactive', 'User': '1234'},
+                  dgpu_stream: dict(self.live)}
+        helper.unit_properties.side_effect = lambda unit: dict(states[unit])
+
+        def manager(argv):
+            self.calls.append(argv)
+            states[dgpu_stream].update(ActiveState='active' if argv[1] == 'start' else 'inactive',
+                                       InvocationID=self.invocation)
+        helper.command.side_effect = manager
+        (self.runtime / f'1234-igpu-{self.run}.env').write_text('x')
+        result = helper.operate(1234, None, {}, 'start', stream, 'dgpu', ['2', 'wayland-0', 'display4'])
+        self.assertEqual(result['unit'], dgpu_stream)
+        self.assertEqual(self.calls, [['/usr/bin/systemctl', 'start', '--', dgpu_stream]])
+        self.assertTrue((self.runtime / f'1234-dgpu-{stream}.env').is_file())
+        helper.operate(1234, None, {}, 'stop', stream, 'dgpu', [self.invocation])
+        self.assertFalse((self.runtime / f'1234-dgpu-{stream}.env').exists())
+        self.assertTrue((self.runtime / f'1234-igpu-{self.run}.env').is_file())
+
     def test_display_profile_resolves_to_a_fixed_config_name(self):
         self.assertEqual(helper.DISPLAY_PROFILES['display2'], 'plasmactl-display2.conf')
-        self.assertEqual(set(helper.DISPLAY_PROFILES), {'display1', 'display2', 'display3'})
+        self.assertEqual(set(helper.DISPLAY_PROFILES), {'display1', 'display2', 'display3', 'display4'})
         self.assertFalse(set(helper.DISPLAY_PROFILES) & set(helper.PROFILES))
 
     def test_active_unit_without_root_record_is_never_adopted(self):
