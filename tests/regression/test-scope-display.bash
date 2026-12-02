@@ -18,12 +18,15 @@ primary_inv=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 # Pure derivation: ports follow the upstream offsets from the configured base.
 _display_valid_index 1 && _display_valid_index 3 || fail 'valid index rejected'
-! _display_valid_index 0 && ! _display_valid_index 4 && ! _display_valid_index x || fail 'bad index accepted'
+_display_valid_index 4 || fail 'display 4 rejected'
+! _display_valid_index 0 && ! _display_valid_index 5 && ! _display_valid_index x || fail 'bad index accepted'
+[[ "$(_display_gpu_role 4)" == dgpu && "$(_display_gpu_role 3)" == igpu ]] || fail 'display 4 is not the dGPU role'
 _display_valid_resolution 1920x1080 && _display_valid_resolution 1366x768 || fail 'valid resolution rejected'
 for bad in 1920 axb 100x100 99999x1080 1920x1080x2 '1920x1080;id'; do
     ! _display_valid_resolution "${bad}" || fail "resolution accepted: ${bad}"
 done
-[[ "$(_display_port 1)" == 48989 && "$(_display_port 3)" == 50989 ]] || fail 'port base not derived'
+[[ "$(_display_port 1)" == 48989 && "$(_display_port 3)" == 50989 && "$(_display_port 4)" == 51989 ]] || fail 'port base not derived'
+[[ "$(_display_tcp_ports 4)" == '51984 51989 51990 52010' && "$(_display_udp_ports 4)" == '51998 51999 52000' ]] || fail 'display 4 port set differs'
 [[ "$(_display_tcp_ports 1)" == '48984 48989 48990 49010' ]] || fail 'TCP port set differs'
 [[ "$(_display_udp_ports 1)" == '48998 48999 49000' ]] || fail 'UDP port set differs'
 [[ "$(_display_sunshine_run "${run}" 2)" == "${run}-s2" ]] || fail 'stream run suffix differs'
@@ -41,6 +44,8 @@ for expected in 'port = 48989' 'stream_audio = disabled' 'capture = kwin' 'outpu
     "log_path = ${SUNSHINE_CONFIG_DIR}/sunshine-display1.log" 'file_state = sunshine_state_display1.json' 'adapter_name = /dev/dri/by-path/pci-0000:00:02.0-render'; do
     grep -Fxq "${expected}" "${conf}" || fail "generated profile lacks: ${expected}"
 done
+# The LAN origin is appended when the host has a route, so match the loopback prefix.
+grep -Fq 'csrf_allowed_origins = https://localhost:48990,https://127.0.0.1:48990' "${conf}" || fail 'display 1 web UI origin not allowed'
 grep -Eq '^sunshine_name = .+-display1$' "${conf}" || fail 'generated name lacks the display suffix'
 ! grep -Eq '47989$' "${conf}" || fail 'display profile reuses the primary port'
 jq -e '.apps[0].name == "Desktop"' "$(_display_apps 1)" >/dev/null || fail 'apps list not published'
@@ -99,6 +104,9 @@ acquire_lock() { return 0; }
 _tcp_port_listening() { [[ "${fixture_listen}" == true ]]; }
 _udp_port_listening() { return 1; }
 _display_adapter() { printf '/dev/dri/by-path/pci-0000:00:02.0-render\n'; }
+_display_adapter_for_role() {
+    if [[ "$1" == dgpu ]]; then printf '/dev/dri/by-path/pci-0000:03:00.0-render\n'; else printf '/dev/dri/by-path/pci-0000:00:02.0-render\n'; fi
+}
 command() { [[ "$1" == -v ]] && return 0; builtin command "$@"; }
 _display_arrange() { printf 'arrange %s\n' "$1" >> "${calls}"; }
 _display_taskbar() {
@@ -131,7 +139,7 @@ _scope_systemctl() {
 }
 _scope_sunshine_helper() {
     printf 'helper %s\n' "$*" >> "${calls}"
-    local action="$1" srun="$2"
+    local action="$1" srun="$2" role="${3:-igpu}"
     if [[ "${srun}" == "${run}" ]]; then
         printf '{"unit":"plasmactl-sunshine-u1234-igpu@%s.service","state":"active","invocation":"%s","recorded":true,"listeners":[47990,48010]}\n' "${run}" "${primary_inv}"
         return 0
@@ -146,7 +154,7 @@ _scope_sunshine_helper() {
             printf '{"state":"active","invocation":"dddddddddddddddddddddddddddddddd","recorded":true,"listeners":[%s,%s]}\n' $(( base + 1 )) $(( base + 21 )) > "${sun_file}" ;;
         stop) printf '{"state":"inactive","invocation":"","recorded":false,"listeners":[]}\n' > "${sun_file}" ;;
     esac
-    jq -c --arg unit "plasmactl-sunshine-u1234-igpu@${srun}.service" '. + {unit:$unit}' "${sun_file}"
+    jq -c --arg unit "plasmactl-sunshine-u1234-${role}@${srun}.service" '. + {unit:$unit}' "${sun_file}"
 }
 displays() { jq -c '.displays // {}' "${SCOPE_STATE_FILE}"; }
 
@@ -281,6 +289,17 @@ _scope_stop_displays || fail 'stop of all streams failed'
 [[ "$(displays)" == '{}' ]] || fail 'streams remain recorded after stop'
 ! grep -q "helper stop ${run} " "${calls}" || fail 'primary Sunshine stopped by the display teardown'
 
+# Display 4 encodes on the dGPU: its Sunshine starts and stops under that role,
+# its encoder is the dGPU render node, and the role is recorded for teardown.
+reset_fixture; cmd_display add 4 1920x1080 >/dev/null || { cat "${TEST_HOME}/errors" >&2; fail 'display 4 add failed'; }
+grep -Fq "helper start ${run}-s4 dgpu 2 wayland-1 display4" "${calls}" || fail 'display 4 did not start on the dGPU role'
+grep -Fq 'adapter_name = /dev/dri/by-path/pci-0000:03:00.0-render' "$(_display_config 4)" || fail 'display 4 encoder is not the dGPU'
+grep -Fq 'csrf_allowed_origins = https://localhost:51990,https://127.0.0.1:51990' "$(_display_config 4)" || fail 'display 4 web UI origin not allowed'
+[[ "$(jq -r '.displays["4"].gpu_role' "${SCOPE_STATE_FILE}")" == dgpu ]] || fail 'display 4 role not recorded'
+: > "${calls}"; cmd_display remove 4 >/dev/null || fail 'display 4 remove failed'
+grep -Fq "helper stop ${run}-s4 dgpu" "${calls}" || fail 'display 4 stopped under the wrong role'
+[[ "$(displays)" == '{}' ]] || fail 'display 4 record remained after removal'
+
 # Preconditions: port conflict, no managed Sunshine, stopped session, bad arguments.
 reset_fixture; fixture_listen=true
 ! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'busy port accepted'
@@ -306,7 +325,7 @@ state_with() {
 good='{"1":{"output_unit":"plasmactl-display-'"${run}"'-1.service","output_invocation":null,"sunshine_run":"'"${run}"'-s1","sunshine_invocation":null,"port":48989,"resolution":"1920x1080"}}'
 state_with null; _real_scope_load || fail 'state without displays rejected'
 state_with "${good}"; _real_scope_load || fail 'valid display record rejected'
-for mutation in '.["4"] = .["1"]' '.["1"].output_unit = "evil.service"' '.["1"].sunshine_run = "../x"' \
+for mutation in '.["5"] = .["1"]' '.["1"].output_unit = "evil.service"' '.["1"].sunshine_run = "../x"' \
     '.["1"].output_invocation = "nothex"' '.["1"].resolution = "big"' '.["1"].port = "48989"'; do
     state_with "$(jq -c "${mutation}" <<< "${good}")"
     ! _real_scope_load >/dev/null 2>&1 || fail "malformed display accepted: ${mutation}"

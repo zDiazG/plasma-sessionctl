@@ -294,6 +294,7 @@ LAST_LOG="${LOG_DIR}/last.log"
 SUNSHINE_TMUX_LOG="${LOG_DIR}/sunshine-tmux.log"
 SUNSHINE_ARGS_EFFECTIVE=""
 SUNSHINE_CONFIG_DIR="${REAL_HOME}/.config/sunshine"
+SUNSHINE_GPU_POLICY="/etc/plasmactl/sunshine.json"
 SUNSHINE_DEFAULT_CONFIG="${SUNSHINE_CONFIG_DIR}/sunshine.conf"
 SUNSHINE_SAFE_CONFIG="${SUNSHINE_CONFIG_DIR}/plasmactl-safe.conf"
 SUNSHINE_SAFE_APPS="${SUNSHINE_CONFIG_DIR}/plasmactl-apps-safe.json"
@@ -2135,9 +2136,10 @@ _scope_load() {
         and (.units|to_entries|all(.key|test("^[a-zA-Z0-9_.@:\\\\-]+\\.(service|scope|target)$")))
         and (.units|to_entries|all(.value|type == "string" and test("^[a-f0-9]{32}$")))
         and ((.displays // {})|type == "object" and (to_entries|all(
-            (.key|test("^[1-3]$")) and (.value|type == "object")
-            and (.value.output_unit|type == "string" and test("^plasmactl-display-[a-f0-9]{32}-[1-3]\\.service$"))
-            and (.value.sunshine_run|type == "string" and test("^[a-f0-9]{32}-s[1-3]$"))
+            (.key|test("^[1-4]$")) and (.value|type == "object")
+            and (.value.output_unit|type == "string" and test("^plasmactl-display-[a-f0-9]{32}-[1-4]\\.service$"))
+            and (.value.sunshine_run|type == "string" and test("^[a-f0-9]{32}-s[1-4]$"))
+            and (.value.gpu_role == null or .value.gpu_role == "igpu" or .value.gpu_role == "dgpu")
             and (.value.port|type == "number") and (.value.resolution|type == "string" and test("^[0-9]+x[0-9]+$"))
             and (.value.output_invocation == null or (.value.output_invocation|type == "string" and test("^[a-f0-9]{32}$")))
             and (.value.sunshine_invocation == null or (.value.sunshine_invocation|type == "string" and test("^[a-f0-9]{32}$"))))))
@@ -2593,7 +2595,10 @@ _scope_start() {
 # instance has its own state, pairing and port block, and runs through the same
 # restricted helper as the primary service.
 
-_display_valid_index() { [[ "$1" =~ ^[1-3]$ ]]; }
+_display_valid_index() { [[ "$1" =~ ^[1-4]$ ]]; }
+# Display 4 encodes on the discrete GPU. Its virtual output stays on the session
+# compositor, so only the Sunshine stream moves to the dGPU render node.
+_display_gpu_role() { if [[ "$1" == 4 ]]; then printf 'dgpu\n'; else printf 'igpu\n'; fi; }
 _display_valid_resolution() {
     local width height
     [[ "$1" =~ ^([0-9]{3,5})x([0-9]{3,5})$ ]] || return 1
@@ -2612,13 +2617,31 @@ _display_effective_port() { _display_recorded_port "$1" || _display_port "$1"; }
 _display_tcp_ports() { local port; port="$(_display_effective_port "$1")"; printf '%s %s %s %s\n' $(( port - 5 )) "${port}" $(( port + 1 )) $(( port + 21 )); }
 _display_udp_ports() { local port; port="$(_display_effective_port "$1")"; printf '%s %s %s\n' $(( port + 9 )) $(( port + 10 )) $(( port + 11 )); }
 
-_display_adapter() {
-    local card pci node
-    card="$(basename "$(jq -r '.gpu' "${SCOPE_STATE_FILE}")")" || return 1
-    pci="$(basename "$(readlink -f "/sys/class/drm/${card}/device" 2>/dev/null)")" || return 1
+_display_adapter() { _display_adapter_for_role igpu; }
+
+_display_adapter_for_role() {
+    local role="$1" card pci node
+    if [[ "${role}" == dgpu ]]; then
+        pci="$(jq -r --arg u "${REAL_UID}" '.users[$u].gpus.dgpu // empty' "${SUNSHINE_GPU_POLICY}" 2>/dev/null)" || return 1
+    else
+        card="$(basename "$(jq -r '.gpu' "${SCOPE_STATE_FILE}")")" || return 1
+        pci="$(basename "$(readlink -f "/sys/class/drm/${card}/device" 2>/dev/null)")" || return 1
+    fi
     node="/dev/dri/by-path/pci-${pci}-render"
     [[ "${pci}" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ && -e "${node}" ]] || return 1
     printf '%s\n' "${node}"
+}
+
+# Sunshine refuses a web UI request whose Origin is not listed, so each stream
+# lists its own web UI port on loopback and on the host's current LAN address.
+# The LAN address is read from the kernel route table; no packet is sent.
+_display_csrf_origins() {
+    local web lan origins
+    web=$(( $1 + 1 ))
+    lan="$(ip -4 -o route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+    origins="https://localhost:${web},https://127.0.0.1:${web}"
+    [[ -n "${lan}" ]] && origins="${origins},https://${lan}:${web}"
+    printf '%s\n' "${origins}"
 }
 
 # Publish absent assets only. Operator edits to an existing profile are kept.
@@ -2665,6 +2688,7 @@ capture = kwin
 encoder = vaapi
 minimum_fps_target = 60
 EOF_DISPLAY_CONF
+    printf 'csrf_allowed_origins = %s\n' "$(_display_csrf_origins "${port}")" >> "${stage}/conf"
     cat > "${stage}/apps" <<'EOF_DISPLAY_APPS'
 {
   "env": {},
@@ -2702,10 +2726,17 @@ _display_output_query_state() {
     return 1
 }
 
+_display_role() {
+    local role
+    role="$(jq -r --arg i "$1" '.displays[$i].gpu_role // .sunshine.role // empty' "${SCOPE_STATE_FILE}")" || return 1
+    [[ -n "${role}" ]] || return 1
+    printf '%s\n' "${role}"
+}
+
 _display_sunshine_info() {
     local idx="$1" run role srun info
     run="$(jq -r '.run' "${SCOPE_STATE_FILE}")" || return 1
-    role="$(jq -r '.sunshine.role' "${SCOPE_STATE_FILE}")" || return 1
+    role="$(_display_role "${idx}")" || return 1
     srun="$(_display_sunshine_run "${run}" "${idx}")"
     info="$(_scope_sunshine_helper status "${srun}" "${role}")" || return 1
     jq -e --arg unit "plasmactl-sunshine-u${REAL_UID}-${role}@${srun}.service" '.unit == $unit
@@ -2866,7 +2897,7 @@ _display_unit_state() {
 # Stop the stream's Sunshine, then its output. Identity must match the record.
 _display_teardown() {
     local idx="$1" run role info recorded current unit properties output_inv ticks=0
-    run="$(jq -r '.run' "${SCOPE_STATE_FILE}")"; role="$(jq -r '.sunshine.role // empty' "${SCOPE_STATE_FILE}")"
+    run="$(jq -r '.run' "${SCOPE_STATE_FILE}")"; role="$(_display_role "${idx}" 2>/dev/null || true)"
     [[ -n "${role}" ]] || { err "Display ${idx} has no recorded Sunshine role; manual review is required."; return 1; }
     info="$(_display_sunshine_info "${idx}")" || return 1
     recorded="$(jq -r --arg i "${idx}" '.displays[$i].sunshine_invocation // empty' "${SCOPE_STATE_FILE}")"
@@ -2925,7 +2956,7 @@ _scope_stop_displays() {
 }
 
 _display_add() {
-    local idx="$1" resolution="$2" run role sid wayland adapter unit srun info port ticks=0 invocation result=0 name
+    local idx="$1" resolution="$2" run role gpu_role sid wayland adapter unit srun info port ticks=0 invocation result=0 name
     run="$(jq -r '.run' "${SCOPE_STATE_FILE}")"; sid="$(jq -r '.sid' "${SCOPE_STATE_FILE}")"
     role="$(jq -r '.sunshine.role // empty' "${SCOPE_STATE_FILE}")"
     wayland="$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")"
@@ -2949,15 +2980,16 @@ _display_add() {
     for port in $(_display_udp_ports "${idx}") ; do
         ! _udp_port_listening "${port}" || { err "UDP port ${port} is already in use; display ${idx} cannot start."; return 1; }
     done
-    adapter="$(_display_adapter)" || { err "Cannot resolve the selected GPU render node."; return 1; }
+    gpu_role="$(_display_gpu_role "${idx}")"
+    adapter="$(_display_adapter_for_role "${gpu_role}")" || { err "Cannot resolve the ${gpu_role} render node for display ${idx}."; return 1; }
     _display_prepare_config "${idx}" "${adapter}" || { err "Cannot publish the display ${idx} Sunshine profile."; return 1; }
     unit="$(_display_unit "${run}" "${idx}")"; srun="$(_display_sunshine_run "${run}" "${idx}")"
     name="$(_display_output_name "${idx}")"
     # Record intent before creating anything, so rollback can find the resources.
     _scope_update --arg i "${idx}" --arg unit "${unit}" --arg srun "${srun}" --arg res "${resolution}" \
-        --argjson port "$(_display_port "${idx}")" --arg out "Virtual-${name}" \
+        --argjson port "$(_display_port "${idx}")" --arg out "Virtual-${name}" --arg gpu "${gpu_role}" \
         '.displays = ((.displays // {}) + {($i): {output_unit:$unit,output_invocation:null,sunshine_run:$srun,
-            sunshine_invocation:null,port:$port,resolution:$res,output:$out}})' || return 1
+            sunshine_invocation:null,port:$port,resolution:$res,output:$out,gpu_role:$gpu}})' || return 1
 
     _display_user_env systemd-run --user --collect --quiet --unit="${unit}" \
         "--setenv=WAYLAND_DISPLAY=${wayland}" --setenv=QT_QPA_PLATFORM=wayland \
@@ -2979,7 +3011,7 @@ _display_add() {
     (( result != 0 )) || _display_taskbar add "${wayland}" "Virtual-${name}" || err "Could not add a taskbar to Virtual-${name}; add one from the panel settings."
 
     if (( result == 0 )); then
-        _scope_sunshine_helper start "${srun}" "${role}" "${sid}" "${wayland}" "display${idx}" >/dev/null || result=$?
+        _scope_sunshine_helper start "${srun}" "${gpu_role}" "${sid}" "${wayland}" "display${idx}" >/dev/null || result=$?
         # Query even after a failed start: preserve any identity for rollback.
         if info="$(_display_sunshine_info "${idx}")"; then
             invocation="$(jq -r '.invocation' <<< "${info}")"
@@ -3053,9 +3085,9 @@ cmd_display() {
     _LOG_CTX="display"
     local action="${1:-}" idx="${2:-}" resolution="${3:-${DISPLAY_RESOLUTION}}" taken
     DISPLAY_LIST_DEGRADED=false
-    case "${action}" in add|remove|list|firewall) ;; *) err "Usage: display add [1-3] [WxH] | remove <1-3|all> | list | firewall [1-3]"; return 2 ;; esac
-    [[ "${DISPLAY_PORT_BASE}" =~ ^[0-9]{4,5}$ ]] && (( 10#${DISPLAY_PORT_BASE} >= 1030 && 10#${DISPLAY_PORT_BASE} + 3021 <= 65535 )) || {
-        err "DISPLAY_PORT_BASE must be a port between 1030 and 62514."; return 2; }
+    case "${action}" in add|remove|list|firewall) ;; *) err "Usage: display add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]"; return 2 ;; esac
+    [[ "${DISPLAY_PORT_BASE}" =~ ^[0-9]{4,5}$ ]] && (( 10#${DISPLAY_PORT_BASE} >= 1030 && 10#${DISPLAY_PORT_BASE} + 4021 <= 65535 )) || {
+        err "DISPLAY_PORT_BASE must be a port between 1030 and 61514."; return 2; }
     acquire_lock || return 1
     [[ -f "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]] || { err "No managed execution is recorded."; return 1; }
     _scope_stale_boot && { err "Scope record belongs to a previous boot; run stop first."; return 1; }
@@ -3068,18 +3100,18 @@ cmd_display() {
                 done
                 [[ -n "${idx}" ]] || { err "All display slots are in use."; return 1; }
             fi
-            _display_valid_index "${idx}" || { err "Display index must be 1, 2 or 3."; return 2; }
+            _display_valid_index "${idx}" || { err "Display index must be 1-4."; return 2; }
             _display_valid_resolution "${resolution}" || { err "Resolution must look like 1920x1080 (640x480 to 7680x4320)."; return 2; }
             _display_add "${idx}" "${resolution}" ;;
         remove)
             if [[ "${idx}" == all ]]; then _scope_stop_displays; return $?; fi
-            _display_valid_index "${idx}" || { err "Display index must be 1, 2, 3 or all."; return 2; }
+            _display_valid_index "${idx}" || { err "Display index must be 1-4 or all."; return 2; }
             jq -e --arg i "${idx}" '(.displays // {})[$i] != null' "${SCOPE_STATE_FILE}" >/dev/null || { err "Display ${idx} is not recorded."; return 1; }
             _display_teardown "${idx}" ;;
         list) _display_list; [[ "${DISPLAY_LIST_DEGRADED}" == false ]] ;;
         firewall)
             if [[ -n "${idx}" ]]; then
-                _display_valid_index "${idx}" || { err "Display index must be 1, 2 or 3."; return 2; }
+                _display_valid_index "${idx}" || { err "Display index must be 1-4."; return 2; }
                 _display_print_firewall "${idx}"
             else
                 for taken in $(jq -r '(.displays // {})|keys[]' "${SCOPE_STATE_FILE}"); do
@@ -4114,7 +4146,7 @@ Commands:
   stop            Stop Sunshine/Plasma and lock physical tmux console
   restart         stop + start
   status          Health check all components
-  display         Extra Moonlight displays (scope backend): add [1-3] [WxH] | remove <1-3|all> | list | firewall [1-3]
+  display         Extra Moonlight displays (scope backend): add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]
   doctor          Diagnose prerequisites
   detect-gpu      Show DRM device map and selected target
   session-check   Inspect login and systemd conflicts before a new execution
@@ -4200,7 +4232,7 @@ _validate_cli_arguments() {
     fi
     case "${command}" in
         display)
-            [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: add [1-3] [WxH] | remove <1-3|all> | list | firewall [1-3]" >&2; return 2; }
+            [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]" >&2; return 2; }
             ;;
         start|stop|restart|status|doctor|detect-gpu|session-check|headless-check|list|debug|cleanup|attach|sunshine-safe|sunshine-profiles|profiles|config-snapshot|config-template|sanity|confirm-igpu|confirm-dgpu|gpu-assert|--help|-h|help)
             [[ "${count}" -le 1 ]] || { echo "ERROR: '${command}' does not accept positional arguments" >&2; return 2; }
