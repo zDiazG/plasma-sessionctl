@@ -10,6 +10,10 @@
 - Re-check the extra output's taskbar after Sunshine is ready and add it again if it was lost.
 - Arrange outputs on add and remove: real outputs at the origin, extra outputs to their right.
 - Extend the restricted Sunshine helper with display stream instances (`<run>-s<slot>`) and fixed `display<slot>` profiles. Reinstall the integration to use them.
+- Add display slot 4 and per-slot encoding GPU: `DISPLAY<N>_GPU` defaults (display 1 and 4 on the dGPU), `display gpu [<N> <igpu|dgpu|toggle>]` to persist or, with `--temporary`, apply a choice for the current activation (kept by `restart`), and a restart of the affected display. The helper accepts slot 4 and a display stream under a GPU role other than its desktop's. Reinstall the integration.
+- Add `display default [igpu|dgpu]` to bring up the default display set (`DISPLAY_DEFAULT_SET`, displays 1 and 2) and realign running displays to their GPU.
+- Generate `csrf_allowed_origins` for extra display profiles so their web UI accepts the LAN origin.
+- Lower the `DISPLAY_PORT_BASE` ceiling to 61514 for the fourth slot.
 
 ## 0.5.1
 

@@ -18,12 +18,20 @@ primary_inv=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 # Pure derivation: ports follow the upstream offsets from the configured base.
 _display_valid_index 1 && _display_valid_index 3 || fail 'valid index rejected'
-! _display_valid_index 0 && ! _display_valid_index 4 && ! _display_valid_index x || fail 'bad index accepted'
+_display_valid_index 4 || fail 'display 4 rejected'
+! _display_valid_index 0 && ! _display_valid_index 5 && ! _display_valid_index x || fail 'bad index accepted'
+DISPLAY_GPU_FILE="${tmp}/display-gpu.json"
+[[ "$(_display_gpu_role 1)" == dgpu && "$(_display_gpu_role 2)" == igpu && "$(_display_gpu_role 3)" == igpu && "$(_display_gpu_role 4)" == dgpu ]] ||
+    fail 'configured display GPU defaults differ'
+[[ "$(_display_gpu_source 1)" == 'dgpu config' ]] || fail 'display 1 role source not reported'
+# The scenarios below were written for an iGPU display 1; the role cases set it explicitly.
+DISPLAY1_GPU=igpu
 _display_valid_resolution 1920x1080 && _display_valid_resolution 1366x768 || fail 'valid resolution rejected'
 for bad in 1920 axb 100x100 99999x1080 1920x1080x2 '1920x1080;id'; do
     ! _display_valid_resolution "${bad}" || fail "resolution accepted: ${bad}"
 done
-[[ "$(_display_port 1)" == 48989 && "$(_display_port 3)" == 50989 ]] || fail 'port base not derived'
+[[ "$(_display_port 1)" == 48989 && "$(_display_port 3)" == 50989 && "$(_display_port 4)" == 51989 ]] || fail 'port base not derived'
+[[ "$(_display_tcp_ports 4)" == '51984 51989 51990 52010' && "$(_display_udp_ports 4)" == '51998 51999 52000' ]] || fail 'display 4 port set differs'
 [[ "$(_display_tcp_ports 1)" == '48984 48989 48990 49010' ]] || fail 'TCP port set differs'
 [[ "$(_display_udp_ports 1)" == '48998 48999 49000' ]] || fail 'UDP port set differs'
 [[ "$(_display_sunshine_run "${run}" 2)" == "${run}-s2" ]] || fail 'stream run suffix differs'
@@ -41,6 +49,8 @@ for expected in 'port = 48989' 'stream_audio = disabled' 'capture = kwin' 'outpu
     "log_path = ${SUNSHINE_CONFIG_DIR}/sunshine-display1.log" 'file_state = sunshine_state_display1.json' 'adapter_name = /dev/dri/by-path/pci-0000:00:02.0-render'; do
     grep -Fxq "${expected}" "${conf}" || fail "generated profile lacks: ${expected}"
 done
+# The LAN origin is appended when the host has a route, so match the loopback prefix.
+grep -Fq 'csrf_allowed_origins = https://localhost:48990,https://127.0.0.1:48990' "${conf}" || fail 'display 1 web UI origin not allowed'
 grep -Eq '^sunshine_name = .+-display1$' "${conf}" || fail 'generated name lacks the display suffix'
 ! grep -Eq '47989$' "${conf}" || fail 'display profile reuses the primary port'
 jq -e '.apps[0].name == "Desktop"' "$(_display_apps 1)" >/dev/null || fail 'apps list not published'
@@ -91,6 +101,7 @@ reset_fixture() {
     rm -f -- "${tmp}"/sun-*.state
     : > "${calls}"
     fixture_listen=false; fixture_output=true; fixture_taskbar=0; fixture_helper_start=ok; fixture_krfb=ok; fixture_query=present; fixture_swap=false
+    rm -f -- "${DISPLAY_GPU_FILE}"; DISPLAY_GPU_TEMPORARY=false; DISPLAY1_GPU=igpu
 }
 eval "$(declare -f _scope_load | sed '1s/^_scope_load/_real_scope_load/')"
 _scope_load() { return 0; }
@@ -99,6 +110,9 @@ acquire_lock() { return 0; }
 _tcp_port_listening() { [[ "${fixture_listen}" == true ]]; }
 _udp_port_listening() { return 1; }
 _display_adapter() { printf '/dev/dri/by-path/pci-0000:00:02.0-render\n'; }
+_display_adapter_for_role() {
+    if [[ "$1" == dgpu ]]; then printf '/dev/dri/by-path/pci-0000:03:00.0-render\n'; else printf '/dev/dri/by-path/pci-0000:00:02.0-render\n'; fi
+}
 command() { [[ "$1" == -v ]] && return 0; builtin command "$@"; }
 _display_arrange() { printf 'arrange %s\n' "$1" >> "${calls}"; }
 _display_taskbar() {
@@ -131,7 +145,7 @@ _scope_systemctl() {
 }
 _scope_sunshine_helper() {
     printf 'helper %s\n' "$*" >> "${calls}"
-    local action="$1" srun="$2"
+    local action="$1" srun="$2" role="${3:-igpu}"
     if [[ "${srun}" == "${run}" ]]; then
         printf '{"unit":"plasmactl-sunshine-u1234-igpu@%s.service","state":"active","invocation":"%s","recorded":true,"listeners":[47990,48010]}\n' "${run}" "${primary_inv}"
         return 0
@@ -146,7 +160,7 @@ _scope_sunshine_helper() {
             printf '{"state":"active","invocation":"dddddddddddddddddddddddddddddddd","recorded":true,"listeners":[%s,%s]}\n' $(( base + 1 )) $(( base + 21 )) > "${sun_file}" ;;
         stop) printf '{"state":"inactive","invocation":"","recorded":false,"listeners":[]}\n' > "${sun_file}" ;;
     esac
-    jq -c --arg unit "plasmactl-sunshine-u1234-igpu@${srun}.service" '. + {unit:$unit}' "${sun_file}"
+    jq -c --arg unit "plasmactl-sunshine-u1234-${role}@${srun}.service" '. + {unit:$unit}' "${sun_file}"
 }
 displays() { jq -c '.displays // {}' "${SCOPE_STATE_FILE}"; }
 
@@ -281,6 +295,80 @@ _scope_stop_displays || fail 'stop of all streams failed'
 [[ "$(displays)" == '{}' ]] || fail 'streams remain recorded after stop'
 ! grep -q "helper stop ${run} " "${calls}" || fail 'primary Sunshine stopped by the display teardown'
 
+# Display 4 encodes on the dGPU: its Sunshine starts and stops under that role,
+# its encoder is the dGPU render node, and the role is recorded for teardown.
+reset_fixture; cmd_display add 4 1920x1080 >/dev/null || { cat "${TEST_HOME}/errors" >&2; fail 'display 4 add failed'; }
+grep -Fq "helper start ${run}-s4 dgpu 2 wayland-1 display4" "${calls}" || fail 'display 4 did not start on the dGPU role'
+grep -Fq 'adapter_name = /dev/dri/by-path/pci-0000:03:00.0-render' "$(_display_config 4)" || fail 'display 4 encoder is not the dGPU'
+grep -Fq 'csrf_allowed_origins = https://localhost:51990,https://127.0.0.1:51990' "$(_display_config 4)" || fail 'display 4 web UI origin not allowed'
+[[ "$(jq -r '.displays["4"].gpu_role' "${SCOPE_STATE_FILE}")" == dgpu ]] || fail 'display 4 role not recorded'
+: > "${calls}"; cmd_display remove 4 >/dev/null || fail 'display 4 remove failed'
+grep -Fq "helper stop ${run}-s4 dgpu" "${calls}" || fail 'display 4 stopped under the wrong role'
+[[ "$(displays)" == '{}' ]] || fail 'display 4 record remained after removal'
+
+# Persistent and temporary GPU choices: precedence, clearing, malformed file.
+reset_fixture
+cmd_display gpu 2 dgpu >/dev/null || fail 'persistent GPU choice refused'
+[[ "$(jq -c . "${DISPLAY_GPU_FILE}")" == '{"2":"dgpu"}' ]] || fail 'persistent GPU choice not written'
+[[ "$(_display_gpu_source 2)" == 'dgpu persistent' ]] || fail 'persistent choice does not win over config'
+DISPLAY_GPU_TEMPORARY=true cmd_display gpu 2 igpu >/dev/null || fail 'temporary GPU choice refused'
+[[ "$(jq -r '.display_gpu["2"]' "${SCOPE_STATE_FILE}")" == igpu ]] || fail 'temporary GPU choice not recorded'
+[[ "$(DISPLAY_SCOPE_ACTIVE=true _display_gpu_source 2)" == 'igpu temporary' ]] || fail 'temporary choice does not win'
+[[ "$(jq -c . "${DISPLAY_GPU_FILE}")" == '{"2":"dgpu"}' ]] || fail 'temporary choice changed the persistent file'
+cmd_display gpu 2 dgpu >/dev/null || fail 'second persistent choice refused'
+[[ "$(jq -c '.display_gpu' "${SCOPE_STATE_FILE}")" == null ]] || fail 'persistent choice left a temporary override'
+! cmd_display gpu 2 amd >/dev/null 2>&1 || fail 'invalid GPU role accepted'
+! cmd_display gpu 5 dgpu >/dev/null 2>&1 || fail 'invalid display slot accepted'
+printf '{"2":"amd"}\n' > "${DISPLAY_GPU_FILE}"
+! cmd_display gpu 3 igpu >/dev/null 2>&1 || fail 'malformed persistent file was overwritten'
+[[ "$(cat "${DISPLAY_GPU_FILE}")" == '{"2":"amd"}' ]] || fail 'malformed persistent file was changed'
+! _display_gpu_role 2 >/dev/null 2>&1 || fail 'malformed persistent file was ignored'
+
+# Switching a running display restarts it: stop under the old role, start under the
+# new one, and rewrite only adapter_name in its operator-owned profile.
+reset_fixture; cmd_display add 2 2560x1440 >/dev/null || fail 'display 2 add failed'
+printf 'qp = 99\n' >> "$(_display_config 2)"
+: > "${calls}"
+cmd_display gpu 2 toggle >/dev/null || { cat "${TEST_HOME}/errors" >&2; fail 'toggle of a running display failed'; }
+grep -Fq "helper stop ${run}-s2 igpu" "${calls}" || fail 'toggle did not stop the old iGPU stream'
+grep -Fq "helper start ${run}-s2 dgpu 2 wayland-1 display2" "${calls}" || fail 'toggle did not start on the dGPU'
+[[ "$(jq -r '.displays["2"].gpu_role + " " + .displays["2"].resolution' "${SCOPE_STATE_FILE}")" == 'dgpu 2560x1440' ]] ||
+    fail 'restarted display lost its role or size'
+grep -Fxq 'adapter_name = /dev/dri/by-path/pci-0000:03:00.0-render' "$(_display_config 2)" || fail 'adapter not switched'
+[[ "$(grep -c '^adapter_name' "$(_display_config 2)")" == 1 ]] || fail 'adapter line duplicated'
+grep -Fxq 'qp = 99' "$(_display_config 2)" || fail 'operator edit lost by the adapter sync'
+: > "${calls}"; cmd_display gpu 2 dgpu >/dev/null || fail 'repeat choice failed'
+! grep -q '^helper st' "${calls}" || fail 'a display already on its role was restarted'
+
+# display default: adds 1 and 2 on their roles, is idempotent, and realigns display 1.
+reset_fixture; DISPLAY1_GPU=dgpu
+cmd_display default >/dev/null || { cat "${TEST_HOME}/errors" >&2; fail 'display default failed'; }
+[[ "$(jq -c '[.displays["1"].gpu_role, .displays["2"].gpu_role]' "${SCOPE_STATE_FILE}")" == '["dgpu","igpu"]' ]] ||
+    fail 'default set did not use display 1 on dGPU and display 2 on iGPU'
+grep -Fq "helper start ${run}-s1 dgpu 2 wayland-1 display1" "${calls}" || fail 'display 1 did not start on the dGPU'
+: > "${calls}"; cmd_display default >/dev/null || fail 'second display default failed'
+! grep -q '^helper st' "${calls}" || fail 'display default restarted displays already in place'
+DISPLAY_GPU_TEMPORARY=true cmd_display default igpu >/dev/null || fail 'temporary display default failed'
+[[ "$(jq -r '.displays["1"].gpu_role' "${SCOPE_STATE_FILE}")" == igpu ]] || fail 'display 1 not moved to the iGPU'
+[[ "$(jq -c '.display_gpu' "${SCOPE_STATE_FILE}")" == '{"1":"igpu"}' ]] || fail 'temporary display 1 choice not recorded'
+[[ ! -e "${DISPLAY_GPU_FILE}" ]] || fail 'temporary display default wrote a persistent choice'
+! grep -Fq "${run}-s2" "${calls}" || fail 'display default touched display 2 while realigning display 1'
+
+# --temporary is accepted only by the two commands that take a role.
+for args in 'display gpu 1 igpu' 'display default dgpu'; do
+    read -ra POSITIONAL <<< "${args}"; DISPLAY_GPU_TEMPORARY=true
+    _validate_cli_arguments >/dev/null 2>&1 || fail "--temporary refused for: ${args}"
+done
+for args in 'display add 1' 'display gpu' 'display default' 'status'; do
+    read -ra POSITIONAL <<< "${args}"; DISPLAY_GPU_TEMPORARY=true
+    ! _validate_cli_arguments >/dev/null 2>&1 || fail "--temporary accepted for: ${args}"
+done
+DISPLAY_GPU_TEMPORARY=false
+jq -e "${_DISPLAY_ROLE_MAP_OK}" <<< '{"1":"igpu","4":"dgpu"}' >/dev/null || fail 'valid restart carry rejected'
+for bad in '{"5":"igpu"}' '{"1":"amd"}' '[]' '"x"'; do
+    ! jq -e "${_DISPLAY_ROLE_MAP_OK}" <<< "${bad}" >/dev/null 2>&1 || fail "bad restart carry accepted: ${bad}"
+done
+
 # Preconditions: port conflict, no managed Sunshine, stopped session, bad arguments.
 reset_fixture; fixture_listen=true
 ! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'busy port accepted'
@@ -306,7 +394,12 @@ state_with() {
 good='{"1":{"output_unit":"plasmactl-display-'"${run}"'-1.service","output_invocation":null,"sunshine_run":"'"${run}"'-s1","sunshine_invocation":null,"port":48989,"resolution":"1920x1080"}}'
 state_with null; _real_scope_load || fail 'state without displays rejected'
 state_with "${good}"; _real_scope_load || fail 'valid display record rejected'
-for mutation in '.["4"] = .["1"]' '.["1"].output_unit = "evil.service"' '.["1"].sunshine_run = "../x"' \
+jq '.display_gpu = {"1":"dgpu"}' "${SCOPE_STATE_FILE}" > "${tmp}/s" && mv "${tmp}/s" "${SCOPE_STATE_FILE}"
+_real_scope_load || fail 'temporary display GPU map rejected'
+jq '.display_gpu = {"1":"amd"}' "${SCOPE_STATE_FILE}" > "${tmp}/s" && mv "${tmp}/s" "${SCOPE_STATE_FILE}"
+! _real_scope_load >/dev/null 2>&1 || fail 'malformed temporary display GPU map accepted'
+state_with "${good}"
+for mutation in '.["5"] = .["1"]' '.["1"].output_unit = "evil.service"' '.["1"].sunshine_run = "../x"' \
     '.["1"].output_invocation = "nothex"' '.["1"].resolution = "big"' '.["1"].port = "48989"'; do
     state_with "$(jq -c "${mutation}" <<< "${good}")"
     ! _real_scope_load >/dev/null 2>&1 || fail "malformed display accepted: ${mutation}"

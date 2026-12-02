@@ -144,6 +144,8 @@ plasmactl display add           # Add a virtual output and its own Sunshine stre
 plasmactl display list          # List extra displays and their state
 plasmactl display remove 1      # Stop one extra display (or: remove all)
 plasmactl display firewall      # Print firewall rules for the recorded displays
+plasmactl display default       # Bring up displays 1 and 2 on their configured GPUs
+plasmactl display gpu 1 toggle  # Move display 1 between iGPU and dGPU encoding
 plasmactl session-check         # Inspect login and user-unit prerequisites for a new execution
 plasmactl sanity                # Validate binaries, DRM nodes, TTYs, and permissions
 plasmactl detect-gpu            # Auto-detect available iGPU and dGPU cards and drivers
@@ -244,7 +246,7 @@ syntax checks do not establish capture, device enforcement or streaming.
 ### Extra displays
 
 Optional and off by default. With a running scope execution and managed Sunshine,
-`plasmactl display add [1-3] [WxH]` creates a virtual KWin output with
+`plasmactl display add [1-4] [WxH]` creates a virtual KWin output with
 `krfb-virtualmonitor` and starts a second managed Sunshine instance that captures
 only that output. One Plasma session, one clipboard and one set of applications
 remain, so windows move between outputs. Moonlight sees the extra stream as one
@@ -257,7 +259,34 @@ plasmactl display add 2 2560x1440     # slot 2 at a chosen size
 plasmactl display list
 plasmactl display firewall 1          # rules to apply yourself; plasmactl never edits the firewall
 plasmactl display remove 1            # or: remove all
+plasmactl display default             # displays 1 and 2 (DISPLAY_DEFAULT_SET), each on its GPU
+plasmactl display default igpu        # same, with display 1 moved to the iGPU (persisted)
+plasmactl display gpu                 # effective GPU per slot and where the choice comes from
+plasmactl display gpu 2 dgpu          # persist; restarts display 2 if it runs on the other GPU
+plasmactl display gpu 1 toggle
+plasmactl --temporary display gpu 1 igpu   # this activation only
 ```
+
+#### Encoding GPU per display
+
+Each slot encodes on the iGPU or the dGPU. The virtual output and its capture
+always stay on the session compositor; only the Sunshine encoder and its device
+allowlist move. Defaults come from `DISPLAY1_GPU=dgpu`, `DISPLAY2_GPU=igpu`,
+`DISPLAY3_GPU=igpu` and `DISPLAY4_GPU=dgpu`. `display gpu <N> <igpu|dgpu|toggle>`
+overrides a slot without editing files and restarts that display at its recorded
+size when it runs on the other GPU. The choice is kept in
+`~/.local/state/plasmactl/display-gpu.json` and wins over the config.
+
+With `--temporary` the choice lives in the execution record only: `restart`
+keeps it, while `stop` followed by `start` returns to the persisted or configured
+role. A persisted choice clears a temporary one for the same slot. The dGPU role
+needs the `dgpu` entry in `/etc/plasmactl/sunshine.json` and its unit template,
+which the integration installer creates when it is prepared with `--dgpu <PCI address>`.
+
+Switching the GPU rewrites only the `adapter_name` line of
+`plasmactl-display<N>.conf`; other edits in that profile are kept. Frames are
+composed on the iGPU and copied to the dGPU for encoding; that copy has a cost
+that has not been measured.
 
 Each slot uses its own port block (`DISPLAY_PORT_BASE + 1000 * slot`; slot 1 is
 48989 by default), its own pairing and state, and a generated profile
@@ -268,9 +297,9 @@ helper keeps the same device allowlist as the primary service. Limits:
 - `display add` also arranges the outputs: real outputs start at 0,0 and extra outputs follow to their right in slot order, because KScreen can otherwise place the new output on the left.
 - In Moonlight's absolute (remote desktop) mouse mode each window controls only its own output, so the pointer cannot cross from one window to the other. To cross, switch the window to relative (game) mouse mode and capture the pointer, or move windows with the keyboard (Meta+Shift+Arrow).
 - Extra streams carry no audio (`stream_audio = disabled`); the primary stream keeps it.
-- The Sunshine web UI of each stream asks for its own first username and password.
+- The Sunshine web UI of each stream asks for its own first username and password. Generated profiles allow its origin on `localhost`, `127.0.0.1` and the host's LAN address at creation time; after an address change, update `csrf_allowed_origins` in that profile.
 - Run `display firewall` and open the ports from the client network only.
-- `stop` removes extra displays first. `restart` does not recreate them.
+- `stop` removes extra displays first. `restart` does not recreate them; run `display default` again.
 - Two Moonlight windows can share one client profile, but a window that was open
   before the new host was added may not know it. Restart that window if the host is missing.
 - Moonlight does not choose a client monitor for a window; place windows with the client's window rules.
@@ -374,7 +403,12 @@ SUNSHINE_SYSTEMD_ASSERT_MODE=journal
 # Extra displays (scope backend)
 DISPLAY_RESOLUTION=1920x1080          # default size for display add
 DISPLAY_ALLOW_PRIMARY_KMS=false        # true skips the primary capture check
-DISPLAY_PORT_BASE=47989               # primary Sunshine port; slot N uses base + 1000 * N
+DISPLAY_PORT_BASE=47989               # primary Sunshine port; slot N uses base + 1000 * N (base <= 61514)
+DISPLAY1_GPU=dgpu                     # encoding GPU per slot (igpu|dgpu); `display gpu` overrides
+DISPLAY2_GPU=igpu
+DISPLAY3_GPU=igpu
+DISPLAY4_GPU=dgpu
+DISPLAY_DEFAULT_SET="1 2"             # slots started by `display default`
 WAIT_DISPLAY_OUTPUT=15                # seconds to wait for KWin to report the output
 KRFB_VIRTUALMONITOR_BIN=/usr/bin/krfb-virtualmonitor
 KSCREEN_DOCTOR_BIN=/usr/bin/kscreen-doctor
