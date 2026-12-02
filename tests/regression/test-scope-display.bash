@@ -90,7 +90,7 @@ reset_fixture() {
     printf 'inactive\n\n' > "${out_file}"
     rm -f -- "${tmp}"/sun-*.state
     : > "${calls}"
-    fixture_listen=false; fixture_output=true; fixture_taskbar=0; fixture_helper_start=ok; fixture_krfb=ok
+    fixture_listen=false; fixture_output=true; fixture_taskbar=0; fixture_helper_start=ok; fixture_krfb=ok; fixture_query=present; fixture_swap=false
 }
 eval "$(declare -f _scope_load | sed '1s/^_scope_load/_real_scope_load/')"
 _scope_load() { return 0; }
@@ -101,8 +101,17 @@ _udp_port_listening() { return 1; }
 _display_adapter() { printf '/dev/dri/by-path/pci-0000:00:02.0-render\n'; }
 command() { [[ "$1" == -v ]] && return 0; builtin command "$@"; }
 _display_arrange() { printf 'arrange %s\n' "$1" >> "${calls}"; }
-_display_taskbar() { printf 'taskbar %s %s %s\n' "$1" "$2" "$3" >> "${calls}"; return "${fixture_taskbar:-0}"; }
+_display_taskbar() {
+    printf 'taskbar %s %s %s\n' "$1" "$2" "$3" >> "${calls}"
+    [[ "${fixture_swap:-false}" != true ]] || printf 'active\nabababababababababababababababab\n' > "${out_file}"
+    return "${fixture_taskbar:-0}"
+}
 _display_output_present() { [[ "${fixture_output}" == true ]]; }
+_display_output_query_state() {
+    [[ "${fixture_query:-present}" != fail ]] || return 2
+    [[ "${fixture_query:-present}" == present ]] && return 0
+    return 1
+}
 _display_user_env() {
     printf 'systemd-run %s\n' "$*" >> "${calls}"
     [[ "${fixture_krfb}" == ok ]] || return 1
@@ -157,6 +166,10 @@ grep -Fq 'display 1: 1920x1080 output=active Sunshine=active port=48989' <<< "${
 rules="$(cmd_display firewall)"
 grep -Fq 'port 48984,48989,48990,49010 proto tcp' <<< "${rules}" || fail 'firewall command lacks recorded stream'
 
+rules="$(DISPLAY_PORT_BASE=50989 cmd_display firewall)"
+grep -Fq 'port 48984,48989,48990,49010 proto tcp' <<< "${rules}" || fail 'firewall rules followed a changed base instead of the recorded port'
+DISPLAY_PORT_BASE=50989 cmd_display list >/dev/null || fail 'list used a changed base instead of the recorded port'
+
 # Slot reuse and conflicts are refused without touching resources.
 : > "${calls}"
 ! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'duplicate index accepted'
@@ -196,6 +209,21 @@ reset_fixture; fixture_output=false
 grep -q '^systemctl stop' "${calls}" || fail 'orphaned output unit was not stopped'
 [[ "$(displays)" == '{}' ]] || fail 'failed add left a record'
 
+# Proven-absent output: cleanup proceeds without touching panels.
+reset_fixture; fixture_output=false; fixture_query=absent
+! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'absent output accepted'
+! grep -q '^taskbar remove' "${calls}" || fail 'panel removal attempted for an absent output'
+grep -q '^systemctl stop' "${calls}" || fail 'absent output unit was not stopped'
+[[ "$(displays)" == '{}' ]] || fail 'absent output left a record'
+
+# Failed KScreen inspection retains the unit and its record.
+reset_fixture; fixture_output=false; fixture_query=fail
+! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'uninspectable output accepted'
+! grep -Eq '^(taskbar remove|systemctl stop|helper start)' "${calls}" || fail 'uninspectable output was modified'
+[[ "$(jq -r '.displays|keys|length' "${SCOPE_STATE_FILE}")" == 1 ]] || fail 'record dropped after failed inspection'
+fixture_query=absent; cmd_display remove 1 >/dev/null 2>&1 || fail 'retry after inspection failure did not clean up'
+[[ "$(displays)" == '{}' ]] || fail 'retry left a record'
+
 # systemd-run failure leaves no record and no Sunshine.
 reset_fixture; fixture_krfb=fail
 ! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'failed output start accepted'
@@ -228,6 +256,23 @@ reset_fixture; cmd_display add 1 1920x1080 >/dev/null
 printf 'active\nffffffffffffffffffffffffffffffff\n' > "${out_file}"
 ! _scope_stop_displays >/dev/null 2>&1 || fail 'changed output invocation was stopped'
 ! grep -q '^systemctl stop' "${calls}" || fail 'output stopped despite a changed invocation'
+
+! grep -q '^taskbar remove' "${calls}" || fail 'panel removed before output ownership was checked'
+
+# An output replaced while its panel is removed is not stopped.
+reset_fixture; cmd_display add 1 1920x1080 >/dev/null; fixture_swap=true; : > "${calls}"
+! cmd_display remove 1 >/dev/null 2>&1 || fail 'replaced output was stopped'
+! grep -q '^systemctl stop' "${calls}" || fail 'systemctl stop issued after replacement'
+[[ "$(jq -r '.displays|keys|length' "${SCOPE_STATE_FILE}")" == 1 ]] || fail 'record dropped after replacement'
+
+# list fails for a changed output invocation or a missing listener.
+reset_fixture; cmd_display add 1 1920x1080 >/dev/null
+cmd_display list >/dev/null || fail 'healthy list failed'
+printf 'active\nffffffffffffffffffffffffffffffff\n' > "${out_file}"
+! cmd_display list >/dev/null 2>&1 || fail 'list passed with a changed output invocation'
+reset_fixture; cmd_display add 1 1920x1080 >/dev/null
+printf '{"state":"active","invocation":"dddddddddddddddddddddddddddddddd","recorded":true,"listeners":[48990]}\n' > "$(sun_state "${run}-s1")"
+! cmd_display list >/dev/null 2>&1 || fail 'list passed with a missing listener'
 
 # Session stop tears every stream down before the primary Sunshine is touched.
 reset_fixture; cmd_display add 1 1920x1080 >/dev/null; cmd_display add 2 1920x1080 >/dev/null

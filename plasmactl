@@ -2606,8 +2606,11 @@ _display_unit() { printf 'plasmactl-display-%s-%s.service\n' "$1" "$2"; }
 _display_sunshine_run() { printf '%s-s%s\n' "$1" "$2"; }
 _display_config() { printf '%s/plasmactl-display%s.conf\n' "${SUNSHINE_CONFIG_DIR}" "$1"; }
 _display_apps() { printf '%s/plasmactl-apps-display%s.json\n' "${SUNSHINE_CONFIG_DIR}" "$1"; }
-_display_tcp_ports() { local port; port="$(_display_port "$1")"; printf '%s %s %s %s\n' $(( port - 5 )) "${port}" $(( port + 1 )) $(( port + 21 )); }
-_display_udp_ports() { local port; port="$(_display_port "$1")"; printf '%s %s %s\n' $(( port + 9 )) $(( port + 10 )) $(( port + 11 )); }
+_display_recorded_port() { jq -er --arg i "$1" '.displays[$i].port | select(type == "number")' "${SCOPE_STATE_FILE}" 2>/dev/null; }
+# A recorded slot keeps the port block it started with, even if DISPLAY_PORT_BASE changes later.
+_display_effective_port() { _display_recorded_port "$1" || _display_port "$1"; }
+_display_tcp_ports() { local port; port="$(_display_effective_port "$1")"; printf '%s %s %s %s\n' $(( port - 5 )) "${port}" $(( port + 1 )) $(( port + 21 )); }
+_display_udp_ports() { local port; port="$(_display_effective_port "$1")"; printf '%s %s %s\n' $(( port + 9 )) $(( port + 10 )) $(( port + 11 )); }
 
 _display_adapter() {
     local card pci node
@@ -2690,6 +2693,15 @@ _display_output_present() {
         sed 's/\x1b\[[0-9;]*m//g' | grep -Eq "^Output: [0-9]+ ${name}( |$)"
 }
 
+_display_output_query_state() {
+    local name output
+    name="Virtual-$(_display_output_name "$1")"
+    output="$(_display_user_env "WAYLAND_DISPLAY=$2" "${KSCREEN_DOCTOR_BIN}" -o 2>/dev/null)" || return 2
+    output="$(sed 's/\x1b\[[0-9;]*m//g' <<< "${output}")"
+    grep -Eq "^Output: [0-9]+ ${name}( |$)" <<< "${output}" && return 0
+    return 1
+}
+
 _display_sunshine_info() {
     local idx="$1" run role srun info
     run="$(jq -r '.run' "${SCOPE_STATE_FILE}")" || return 1
@@ -2707,7 +2719,7 @@ _display_sunshine_ready() {
     invocation="$(jq -r --arg i "${idx}" '.displays[$i].sunshine_invocation // empty' "${SCOPE_STATE_FILE}")" || return 1
     [[ -n "${invocation}" ]] || return 1
     jq -e --arg inv "${invocation}" '.recorded and .state == "active" and .invocation == $inv' <<< "${info}" >/dev/null || return 1
-    port="$(_display_port "${idx}")"
+    port="$(_display_effective_port "${idx}")"
     for port in $(( port + 1 )) $(( port + 21 )); do
         jq -e --argjson p "${port}" '.listeners|index($p) != null' <<< "${info}" >/dev/null || return 1
     done
@@ -2875,12 +2887,22 @@ _display_teardown() {
     case "$(_scope_property "${properties}" ActiveState)" in
         inactive|failed) ;;
         *)
-            _display_taskbar remove "$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")" \
-                "$(jq -r --arg i "${idx}" '.displays[$i].output // empty' "${SCOPE_STATE_FILE}")" || {
-                err "Display ${idx} taskbar was not removed; its output stays up to avoid a plasmashell crash. Remove the panel in the panel settings, then retry."; return 1; }
             [[ -n "${output_inv}" && "$(_scope_property "${properties}" InvocationID)" == "${output_inv}" ]] || {
-                err "Display ${idx} output invocation changed or was not recorded; refusing stop."; return 1;
+                err "Display ${idx} output invocation changed or was not recorded; refusing panel changes or stop."; return 1;
             }
+            local query_rc
+            _display_output_query_state "${idx}" "$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")" || query_rc=$?
+            query_rc="${query_rc:-0}"
+            if (( query_rc == 0 )); then
+                _display_taskbar remove "$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")" \
+                    "$(jq -r --arg i "${idx}" '.displays[$i].output // empty' "${SCOPE_STATE_FILE}")" || {
+                    err "Display ${idx} taskbar was not removed; its output stays up. Remove the panel in panel settings, then retry."; return 1; }
+            elif (( query_rc != 1 )); then
+                err "Cannot inspect display ${idx} output; retaining its record and unit."; return 1
+            fi
+            properties="$(_scope_unit "${unit}")" || return 1
+            [[ "$(_scope_property "${properties}" InvocationID)" == "${output_inv}" ]] || {
+                err "Display ${idx} output changed while removing its taskbar; refusing stop."; return 1; }
             _scope_systemctl stop -- "${unit}" || return 1
             while (( ticks < WAIT_STOP * 5 )); do
                 case "$(_display_unit_state "${unit}")" in inactive|failed) break ;; esac
@@ -3017,7 +3039,12 @@ _display_list() {
         printf 'display %s: %s output=%s Sunshine=%s port=%s\n' "${idx}" \
             "$(jq -r --arg i "${idx}" '.displays[$i].resolution' "${SCOPE_STATE_FILE}")" "${out_state}" "${sun_state}" \
             "$(jq -r --arg i "${idx}" '.displays[$i].port' "${SCOPE_STATE_FILE}")"
-        [[ "${out_state}" == active && "${sun_state}" == active ]] || DISPLAY_LIST_DEGRADED=true
+        local out_inv expected_out_inv info_ready
+        expected_out_inv="$(jq -r --arg i "${idx}" '.displays[$i].output_invocation // empty' "${SCOPE_STATE_FILE}")"
+        out_inv="$(_scope_property "$(_scope_unit "$(jq -r --arg i "${idx}" '.displays[$i].output_unit' "${SCOPE_STATE_FILE}")")" InvocationID 2>/dev/null || true)"
+        info_ready=false
+        if [[ "${sun_state}" == active ]] && _display_sunshine_ready "${idx}" "${info}"; then info_ready=true; fi
+        [[ "${out_state}" == active && -n "${expected_out_inv}" && "${out_inv}" == "${expected_out_inv}" && "${info_ready}" == true ]] || DISPLAY_LIST_DEGRADED=true
     done
     [[ "${found}" == true ]] || printf 'No extra displays are recorded.\n'
 }
