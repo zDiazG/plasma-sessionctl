@@ -14,6 +14,10 @@
 - Add `display default [igpu|dgpu]` to bring up the default display set (`DISPLAY_DEFAULT_SET`, displays 1 and 2) and realign running displays to their GPU.
 - Generate `csrf_allowed_origins` for extra display profiles so their web UI accepts the LAN origin.
 - Lower the `DISPLAY_PORT_BASE` ceiling to 61514 for the fourth slot.
+- Check the output's invocation before removing its taskbar and again before stopping it. Clean up an output that KScreen proves absent without touching panels, and keep the record when KScreen cannot be queried.
+- Keep a recorded slot's port for readiness, `display list` and `display firewall` after `DISPLAY_PORT_BASE` changes.
+- Make `display list` fail when an output invocation changed or a stream's Sunshine is not ready on its recorded listeners.
+- Document pairing an extra display in the installation guide.
 
 ## 0.5.1
 
