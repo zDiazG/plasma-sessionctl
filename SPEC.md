@@ -189,8 +189,8 @@ process owned by the user. Automatic Sunshine restart is initially disabled.
 
 ## Extra display streams
 
-`plasmactl display add|remove|list|firewall` exists only for the scope backend
-with managed Sunshine. Slots 1 to 3 are allowed. Each slot owns:
+`plasmactl display add|remove|list|firewall|gpu|default` exists only for the scope
+backend with managed Sunshine. Slots 1 to 4 are allowed. Each slot owns:
 
 - a transient user unit `plasmactl-display-<run>-<slot>.service` running
   `krfb-virtualmonitor --name plasmactl-d<slot>`, which creates the KWin output
@@ -198,13 +198,14 @@ with managed Sunshine. Slots 1 to 3 are allowed. Each slot owns:
 - a managed Sunshine system unit using the existing template with instance
   `<run>-s<slot>`, the fixed profile `display<slot>` (file
   `plasmactl-display<slot>.conf`) and its own state, credentials and ports;
-- a `displays` entry in `scope-session.json` with both unit invocations, port and
-  resolution. The record is written before any resource is created, so a failed
+- a `displays` entry in `scope-session.json` with both unit invocations, port,
+  resolution and encoding GPU role (`gpu_role`). The record is written before any resource is created, so a failed
   add rolls back only what it recorded.
 
 The helper accepts the `-s<slot>` suffix on the run argument and requires the
-matching profile. It starts a stream only while the same run's primary Sunshine is
-active and recorded, and keeps `DevicePolicy=closed` with the same allowlist.
+matching profile. It starts a stream only while a primary Sunshine of the same run
+is active and recorded under any role, so a stream can encode on the dGPU while
+the desktop and its primary stream run on the iGPU. It keeps `DevicePolicy=closed` with the same allowlist.
 Validation, naming, record files and stop identity checks are unchanged.
 
 Absolute pointer devices span KWin's whole desktop. The Sunshine KMS backend
@@ -218,8 +219,12 @@ anchored at the origin and extra outputs follow to their right in slot order.
 Each extra output is given a bottom taskbar through plasmashell scripting, placed
 by geometry. Plasmashell applies screen and panel changes asynchronously and can
 keep an orphaned panel after its screen disappears. The controller therefore
-removes the panel before it stops the output, confirms the removal, and refuses
-to stop the output if the removal is not confirmed. After the output stops, it
+first checks that the output unit still has its recorded invocation, then asks
+KScreen whether the output exists. If it exists, the controller removes the
+panel, confirms the removal and refuses to stop the output if the removal is not
+confirmed. If KScreen proves the output absent, no panel is touched. If KScreen
+cannot be queried, the unit and record are kept. The invocation is checked again
+immediately before the stop, because the panel removal can wait. After the output stops, it
 removes panels bound to screens that no longer exist. This is best effort: an
 add can lose its panel, and an orphan can survive. After Sunshine is ready, the
 controller checks the panel once more and re-adds it if it is gone. A plasmashell
@@ -228,22 +233,39 @@ restart outside the controller changes its invocation. Only for
 main process still carries the run's markers (run id, session id, GPU selection);
 every other unit with a changed invocation is refused.
 
-Ports derive from `DISPLAY_PORT_BASE + 1000 * slot`: TCP base-5, base, base+1 and
+Ports of a new slot derive from `DISPLAY_PORT_BASE + 1000 * slot`: TCP base-5, base, base+1 and
 base+21; UDP base+9, base+10 and base+11. Add refuses a slot whose ports already
-listen. The generated profile enables LAN encryption mode 1, WAN mode 2, no
+listen. A recorded slot keeps its recorded port: readiness, `display list` and
+`display firewall` use it even if `DISPLAY_PORT_BASE` changes later. The base is
+limited to 61514 so slot 4 stays below 65536. `display list` returns failure when
+a slot's output invocation changed or its Sunshine is not active on its recorded
+invocation and listeners. The generated profile enables LAN encryption mode 1, WAN mode 2, no
 controller and no audio. It is published only when absent.
 
 Stop and failed-add rollback stop a stream's Sunshine by recorded invocation
 first, then its output unit, and refuse when either invocation changed. Session
 stop removes all extra displays before the primary Sunshine. State from a
 previous boot is cleared without signalling units. Restart does not recreate
-extra displays. `plasmactl` never changes the firewall; `display firewall` prints
+extra displays; `display default` brings up `DISPLAY_DEFAULT_SET` (displays 1
+and 2).
+
+Each slot has an encoding GPU role, `igpu` or `dgpu`, resolved in this order: a
+temporary choice in the execution record (`display_gpu`, only while the
+execution runs), the persisted choice in `display-gpu.json`, then
+`DISPLAY<N>_GPU`. The virtual output and capture stay on the session compositor;
+only the Sunshine unit role, device allowlist and the profile's `adapter_name`
+change. `display gpu <N> <role>` rewrites only that `adapter_name` line and
+restarts the slot at its recorded size when it runs on the other role. `restart`
+carries temporary choices to the new execution; `stop` drops them. `plasmactl` never changes the firewall; `display firewall` prints
 the rules. Audio is not provided on extra streams: Sunshine instances share the
 user's `sink-sunshine-*` devices and default-sink switching, so per-stream audio
 needs separate evidence. Runtime evidence covers one Intel iGPU host: add, remove,
 restart and re-add, pairing that survives re-adding a slot, and two simultaneous
-1080p60 streams. Frame rate, latency, driving the real client pointer across both windows, per-stream
-audio and the dGPU role are unverified. A controller older than this release does not know the
+1080p60 streams. On an Intel iGPU plus AMD dGPU host, the dGPU role, `display gpu`
+moves, the temporary carry over `restart` and `display default` were exercised
+at the service and listener level; a client stream encoded on the dGPU was not.
+Frame rate, latency, driving the real client pointer across both windows and
+per-stream audio are unverified. A controller older than this release does not know the
 `displays` field and will not stop extra displays.
 
 ## Exit status and evidence

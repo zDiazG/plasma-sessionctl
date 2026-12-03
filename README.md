@@ -298,13 +298,14 @@ helper keeps the same device allowlist as the primary service. Limits:
 - In Moonlight's absolute (remote desktop) mouse mode each window controls only its own output, so the pointer cannot cross from one window to the other. To cross, switch the window to relative (game) mouse mode and capture the pointer, or move windows with the keyboard (Meta+Shift+Arrow).
 - Extra streams carry no audio (`stream_audio = disabled`); the primary stream keeps it.
 - The Sunshine web UI of each stream asks for its own first username and password. Generated profiles allow its origin on `localhost`, `127.0.0.1` and the host's LAN address at creation time; after an address change, update `csrf_allowed_origins` in that profile.
-- Run `display firewall` and open the ports from the client network only.
+- Run `display firewall` and open the ports from the client network only. A running slot keeps the port block it started with even if `DISPLAY_PORT_BASE` changes later.
+- `display list` exits non-zero when a slot's output was replaced or its Sunshine is not listening on its recorded ports.
 - `stop` removes extra displays first. `restart` does not recreate them; run `display default` again.
 - Two Moonlight windows can share one client profile, but a window that was open
   before the new host was added may not know it. Restart that window if the host is missing.
 - Moonlight does not choose a client monitor for a window; place windows with the client's window rules.
 - Deleting `~/.config/sunshine/sunshine_state_display<N>.json` gives that slot a new host identity and drops its pairing. Moonlight then reports an unexpected host until you remove the old entry and pair again.
-- `display add` tries to add a bottom taskbar on the new output, and `display remove` tries to remove it. Both are best effort. Plasma can drop the panel after the add (the controller checks again once Sunshine is up and re-adds it), and a removal can leave an orphaned panel that crashes plasmashell on its next start. If `display remove` reports that the taskbar was not removed, it keeps the output up on purpose. Remove the panel in the panel settings, then retry. If `plasmashell` crashes or shows a panel on a missing screen, delete that panel in the panel settings.
+- `display add` tries to add a bottom taskbar on the new output, and `display remove` tries to remove it. Both are best effort. Plasma can drop the panel after the add (the controller checks again once Sunshine is up and re-adds it), and a removal can leave an orphaned panel that crashes plasmashell on its next start. If `display remove` reports that the taskbar was not removed, it keeps the output up on purpose. Remove the panel in the panel settings, then retry. When KWin never showed the output, `display remove` skips the panel and stops the unit; when `kscreen-doctor` cannot be queried, it keeps the unit and record so you can retry. If `plasmashell` crashes or shows a panel on a missing screen, delete that panel in the panel settings.
 - If systemd restarts plasmashell (for example after a crash), the next `plasmactl` command re-adopts the new invocation, but only while the process still carries this run's markers. Any other unit with a changed invocation is still refused.
 - Clipboard sync is not part of Moonlight or Sunshine. Use a session-level tool such as KDE Connect;
   one clipboard serves every output.
@@ -313,7 +314,11 @@ Add, remove, `restart` and re-add were exercised on one Intel iGPU host with
 Moonlight 6.2 on a second machine. Two 1080p60 streams (primary H.264, extra
 HEVC) ran together with hardware encode on the iGPU and the extra stream's
 service held to the closed device policy. Frame rate, latency and long-term
-reliability were not measured, and the dGPU roles are untested.
+reliability were not measured. On a host with an Intel iGPU and an AMD dGPU,
+the dGPU role was exercised at the service level: `display gpu` moves, the
+`--temporary` carry over `restart`, and `display default` brought each slot up
+on its role with its listeners. A Moonlight stream encoded on the dGPU and the
+cost of the cross-GPU frame copy were not measured.
 
 ### Flags
 
@@ -323,6 +328,7 @@ reliability were not measured, and the dGPU roles are untested.
 - `--verbose` — Enable verbose debug logging output during execution.
 - `--session-backend=legacy|systemd-scope` — Select the lifecycle backend.
 - `--plasma-only` — Omit Sunshine for scope `start` or `restart`.
+- `--temporary` — With `display gpu <N> <role>` or `display default <role>`, apply the GPU choice to the current execution only.
 - `--fix` — Auto-apply fixes where applicable (used with `sanity`).
 - `-h`, `--help` — Show CLI help reference.
 

@@ -236,8 +236,42 @@ exists. `display add` also adds a bottom taskbar to the new output. It is best e
 check it after the add, and remove any orphaned panel in the panel settings if
 plasmashell reports a crash. `display add` refuses to continue unless the primary Sunshine is ready, the
 slot's ports are free and KWin reports the new output. Apply the printed firewall
-rules yourself, then add `<host>:<port>` in Moonlight, pair through the Sunshine
-web UI of that slot, and connect from a second Moonlight window.
+rules yourself, then pair the slot as described below.
+
+To use the dGPU for a slot (`DISPLAY1_GPU` and `DISPLAY4_GPU` default to it),
+prepare the integration with `--dgpu <PCI address>` so `/etc/plasmactl/sunshine.json`
+has a `dgpu` entry. `plasmactl display gpu` shows the effective role per slot.
+After a restart of the execution, run `plasmactl display default` to bring up
+displays 1 and 2 again.
+
+### Pairing an extra display
+
+Each slot is a separate Sunshine host with its own web UI, credentials and
+pairing. With the default base, slot N uses Moonlight port `47989 + 1000 * N`
+and web UI port one higher:
+
+| Slot | Moonlight host | Sunshine web UI |
+| --- | --- | --- |
+| 1 | `<host>:48989` | `https://<host>:48990` |
+| 2 | `<host>:49989` | `https://<host>:49990` |
+| 3 | `<host>:50989` | `https://<host>:50990` |
+| 4 | `<host>:51989` | `https://<host>:51990` |
+
+`plasmactl display list` prints the recorded port of each running slot; use it
+when `DISPLAY_PORT_BASE` is not the default.
+
+1. Open the slot's web UI. On the first visit it asks you to create a username
+   and password for that slot only; the primary's credentials do not apply.
+   The UI accepts `localhost`, `127.0.0.1` and the LAN address the host had when
+   the profile was generated. After an address change, update
+   `csrf_allowed_origins` in `~/.config/sunshine/plasmactl-display<N>.conf`.
+2. In Moonlight, add the host as `<host>:<moonlight port>`. Moonlight shows a PIN.
+3. Enter that PIN on the PIN page of the same slot's web UI. A PIN entered on
+   another slot's UI or on the primary UI does not pair this slot.
+4. Connect from a second Moonlight window, next to the primary stream.
+
+The pairing is stored in `sunshine_state_display<N>.json` and survives
+`display remove` and `display add` of the same slot.
 
 ## Network ports
 
