@@ -2062,10 +2062,19 @@ _scope_sunshine_ready() {
 }
 
 _scope_start_sunshine() {
-    local run="$1" sid="$2" role="$3" display info invocation ticks=0 result=0
+    local run="$1" sid="$2" role="$3" display info invocation ticks=0 result=0 audio_enabled=true profile_file audio_setting
     display="$(_scope_wayland_display "${run}")" || { err "No owned Wayland socket is ready."; return 1; }
-    _scope_update --arg role "${role}" --arg profile "${SUNSHINE_PROFILE}" --arg display "${display}" \
-        '.sunshine = {role:$role,profile:$profile,display:$display,invocation:null}' || return 1
+    case "${SUNSHINE_PROFILE}" in
+        normal) profile_file="${SUNSHINE_DEFAULT_CONFIG}" ;;
+        safe) profile_file="${SUNSHINE_SAFE_CONFIG}" ;;
+        performance) profile_file="${SUNSHINE_PERF_CONFIG}" ;;
+        *) err "Unsupported managed Sunshine profile."; return 1 ;;
+    esac
+    [[ -f "${profile_file}" && ! -L "${profile_file}" ]] || { err "Managed Sunshine profile is missing or unsafe."; return 1; }
+    audio_setting="$(_display_conf_get "${profile_file}" stream_audio)"
+    [[ "${audio_setting,,}" == disabled ]] && audio_enabled=false
+    _scope_update --arg role "${role}" --arg profile "${SUNSHINE_PROFILE}" --arg display "${display}" --argjson audio "${audio_enabled}" \
+        '.sunshine = {role:$role,profile:$profile,display:$display,audio_enabled:$audio,invocation:null}' || return 1
     _scope_sunshine_helper start "${run}" "${role}" "${sid}" "${display}" "${SUNSHINE_PROFILE}" >/dev/null || result=$?
     # Query even after a failed start: the manager may have activated the unit
     # before a later readiness query failed. Preserve its identity for rollback.
@@ -2158,6 +2167,7 @@ _scope_load() {
             and (.role == "igpu" or .role == "dgpu")
             and (.profile == "normal" or .profile == "safe" or .profile == "performance")
             and (.display|type == "string" and test("^wayland-[0-9]+$"))
+            and (.audio_enabled == null or (.audio_enabled|type == "boolean"))
             and (.invocation == null or (.invocation|type == "string" and test("^[a-f0-9]{32}$")))))
     ' "${SCOPE_STATE_FILE}" >/dev/null || {
         err "Scope state is invalid or belongs to another boot/user; preserving it for review."
@@ -2843,6 +2853,115 @@ _display_conf_get() {
     sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*\$/\\1/p" "$1" 2>/dev/null | tail -n 1
 }
 
+# Compare the profile with the mode the managed process loaded at startup.
+_display_primary_audio_state() {
+    local profile file value current recorded
+    profile="$(jq -r '.sunshine.profile // empty' "${SCOPE_STATE_FILE}")" || return 1
+    case "${profile}" in
+        normal) file="${SUNSHINE_DEFAULT_CONFIG}" ;;
+        safe) file="${SUNSHINE_SAFE_CONFIG}" ;;
+        performance) file="${SUNSHINE_PERF_CONFIG}" ;;
+        *) err "The primary Sunshine profile is unknown; cannot assign an audio owner."; return 1 ;;
+    esac
+    [[ -f "${file}" && ! -L "${file}" ]] || { err "The primary Sunshine profile is missing or unsafe."; return 1; }
+    value="$(_display_conf_get "${file}" stream_audio)"
+    current=true
+    [[ "${value,,}" == disabled ]] && current=false
+    recorded="$(jq -r 'if (.sunshine|has("audio_enabled")) then .sunshine.audio_enabled|tostring else "" end' "${SCOPE_STATE_FILE}")" || return 1
+    if [[ "${recorded}" != "${current}" ]]; then
+        err "The primary Sunshine audio setting changed after startup; restart the managed execution before changing display audio."
+        return 1
+    fi
+    printf '%s\n' "${current}"
+}
+
+# Change only stream_audio in an operator-owned display profile.
+_display_sync_audio() {
+    local idx="$1" mode="$2" conf tmp
+    [[ "${mode}" == enabled || "${mode}" == disabled ]] || return 2
+    conf="$(_display_config "${idx}")"
+    [[ -f "${conf}" && ! -L "${conf}" ]] || { err "Display ${idx} profile is missing or unsafe."; return 1; }
+    grep -Fxq "stream_audio = ${mode}" "${conf}" && return 0
+    tmp="$(mktemp "${SUNSHINE_CONFIG_DIR}/.plasmactl-display.XXXXXX")" || return 1
+    awk -v m="${mode}" '/^[[:space:]]*stream_audio[[:space:]]*=/ { if (!d) print "stream_audio = " m; d = 1; next } { print }
+        END { if (!d) print "stream_audio = " m }' "${conf}" > "${tmp}" &&
+        chmod --reference="${conf}" -- "${tmp}" && mv -f -- "${tmp}" "${conf}" || { rm -f -- "${tmp}"; return 1; }
+}
+
+# Restart only one stream's Sunshine instance, retaining its virtual output.
+_display_restart_sunshine_audio() {
+    local idx="$1" mode="$2" run role sid wayland info current ticks=0 invocation result=0
+    run="$(jq -r '.run' "${SCOPE_STATE_FILE}")" || return 1
+    role="$(_display_role "${idx}")" || return 1
+    sid="$(jq -r '.sid' "${SCOPE_STATE_FILE}")" || return 1
+    wayland="$(jq -r '.wayland' "${SCOPE_STATE_FILE}")" || return 1
+    info="$(_display_sunshine_info "${idx}")" || return 1
+    current="$(jq -r '.invocation // empty' <<< "${info}")"
+    if [[ "$(jq -r '.state' <<< "${info}")" == active ]]; then
+        [[ -n "${current}" && "${current}" == "$(jq -r --arg i "${idx}" '.displays[$i].sunshine_invocation // empty' "${SCOPE_STATE_FILE}")" ]] || {
+            err "Display ${idx} Sunshine invocation changed; refusing audio restart."; return 1; }
+        _scope_sunshine_helper stop "$(_display_sunshine_run "${run}" "${idx}")" "${role}" "${current}" >/dev/null || return 1
+    elif jq -e '.recorded' <<< "${info}" >/dev/null; then
+        err "Display ${idx} Sunshine is not active but still has a recorded unit."; return 1
+    fi
+    _display_sync_audio "${idx}" "${mode}" || return 1
+    _scope_update --arg i "${idx}" '.displays[$i].sunshine_invocation = null' || return 1
+    _scope_sunshine_helper start "$(_display_sunshine_run "${run}" "${idx}")" "${role}" "${sid}" "${wayland}" "display${idx}" >/dev/null || result=$?
+    if info="$(_display_sunshine_info "${idx}")"; then
+        invocation="$(jq -r '.invocation // empty' <<< "${info}")"
+        if [[ "${invocation}" =~ ^[a-f0-9]{32}$ ]] && jq -e '.recorded' <<< "${info}" >/dev/null; then
+            _scope_update --arg i "${idx}" --arg inv "${invocation}" '.displays[$i].sunshine_invocation = $inv' || result=1
+        else result=1; fi
+    else result=1; fi
+    while (( result == 0 && ticks < WAIT_SUNSHINE_PORTS )); do
+        _display_sunshine_ready "${idx}" "${info}" && break
+        [[ "$(jq -r '.state' <<< "${info}")" == active ]] || break
+        sleep 1; (( ticks += 1 ))
+        info="$(_display_sunshine_info "${idx}")" || { result=1; break; }
+    done
+    if (( result == 0 )) && ! _display_sunshine_ready "${idx}" "${info}"; then
+        err "Display ${idx} Sunshine did not reopen its listeners after the audio change."; result=1
+    fi
+    return "${result}"
+}
+
+# The primary stream owns audio when enabled. Otherwise the lowest active extra
+# slot owns it. Disable the old owner before enabling a replacement.
+_display_audio_reconcile() {
+    local primary owner= idx mode
+    primary="$(_display_primary_audio_state)" || return 1
+    if [[ "${primary}" == false ]]; then
+        owner="$(jq -r '(.displays // {}) | keys | map(tonumber) | min // empty' "${SCOPE_STATE_FILE}")" || return 1
+    fi
+    while IFS= read -r idx; do
+        [[ -n "${idx}" ]] || continue
+        mode=disabled
+        [[ "${primary}" == false && "${idx}" == "${owner}" ]] && mode=enabled
+        if [[ "$(tr '[:upper:]' '[:lower:]' <<< "$(_display_conf_get "$(_display_config "${idx}")" stream_audio)")" != "${mode}" ]]; then
+            _display_restart_sunshine_audio "${idx}" "${mode}" || return 1
+        fi
+    done < <(jq -r '(.displays // {}) | keys | sort_by(tonumber)[]' "${SCOPE_STATE_FILE}")
+}
+
+# Settle existing streams and transfer ownership first if the new slot has
+# priority, so two Sunshine instances never capture audio at the same time.
+_display_audio_prepare_add() {
+    local idx="$1" primary owner= current
+    _display_audio_reconcile || return 1
+    primary="$(_display_primary_audio_state)" || return 1
+    if [[ "${primary}" == true ]]; then _display_sync_audio "${idx}" disabled; return; fi
+    owner="$(jq -r '(.displays // {}) | keys | map(tonumber) | min // empty' "${SCOPE_STATE_FILE}")" || return 1
+    if [[ -z "${owner}" || 10#${idx} -lt 10#${owner} ]]; then
+        if [[ -n "${owner}" ]]; then
+            current="$(tr '[:upper:]' '[:lower:]' <<< "$(_display_conf_get "$(_display_config "${owner}")" stream_audio)")"
+            [[ "${current}" != enabled ]] || _display_restart_sunshine_audio "${owner}" disabled || return 1
+        fi
+        _display_sync_audio "${idx}" enabled
+    else
+        _display_sync_audio "${idx}" disabled
+    fi
+}
+
 _display_primary_capture_error() {
     local profile file capture output
     profile="$(jq -r '.sunshine.profile // empty' "${SCOPE_STATE_FILE}")"
@@ -2976,7 +3095,7 @@ _display_unit_state() {
 
 # Stop the stream's Sunshine, then its output. Identity must match the record.
 _display_teardown() {
-    local idx="$1" run role info recorded current unit properties output_inv ticks=0
+    local idx="$1" reconcile="${2:-true}" run role info recorded current unit properties output_inv ticks=0
     run="$(jq -r '.run' "${SCOPE_STATE_FILE}")"; role="$(_display_role "${idx}" 2>/dev/null || true)"
     [[ -n "${role}" ]] || { err "Display ${idx} has no recorded Sunshine role; manual review is required."; return 1; }
     info="$(_display_sunshine_info "${idx}")" || return 1
@@ -3025,13 +3144,14 @@ _display_teardown() {
     _scope_update --arg i "${idx}" 'del(.displays[$i]) | if (.displays|length) == 0 then del(.displays) else . end' || return 1
     _display_arrange "$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")" || true
     _display_remove_orphan_panels
+    if [[ "${reconcile}" == true ]]; then _display_audio_reconcile; fi
 }
 
 _scope_stop_displays() {
     local idx
     jq -e '(.displays // {}) | length > 0' "${SCOPE_STATE_FILE}" >/dev/null 2>&1 || return 0
     for idx in $(jq -r '.displays|keys[]' "${SCOPE_STATE_FILE}"); do
-        _display_teardown "${idx}" || return 1
+        _display_teardown "${idx}" false || return 1
     done
 }
 
@@ -3064,6 +3184,7 @@ _display_add() {
     adapter="$(_display_adapter_for_role "${gpu_role}")" || { err "Cannot resolve the ${gpu_role} render node for display ${idx}."; return 1; }
     _display_prepare_config "${idx}" "${adapter}" || { err "Cannot publish the display ${idx} Sunshine profile."; return 1; }
     _display_sync_adapter "${idx}" "${adapter}" || { err "Cannot point the display ${idx} profile at the ${gpu_role} render node."; return 1; }
+    _display_audio_prepare_add "${idx}" || { err "Cannot assign a single Sunshine audio owner."; return 1; }
     unit="$(_display_unit "${run}" "${idx}")"; srun="$(_display_sunshine_run "${run}" "${idx}")"
     name="$(_display_output_name "${idx}")"
     # Record intent before creating anything, so rollback can find the resources.
@@ -3115,7 +3236,8 @@ _display_add() {
     fi
     if (( result != 0 )); then
         err "Display ${idx} failed to start; rolling back its own resources."
-        _display_teardown "${idx}" || err "Rollback could not prove or stop every display component; state retained for review."
+        _display_teardown "${idx}" false || err "Rollback could not prove or stop every display component; state retained for review."
+        _display_audio_reconcile || err "Could not restore the remaining display audio owner."
         return 1
     fi
     # Starting the capture can make KWin relayout and plasmashell rebuild its
@@ -3167,7 +3289,7 @@ _display_restart() {
     local idx="$1" resolution
     resolution="$(jq -r --arg i "${idx}" '.displays[$i].resolution' "${SCOPE_STATE_FILE}")" || return 1
     _display_valid_resolution "${resolution}" || resolution="${DISPLAY_RESOLUTION}"
-    _display_teardown "${idx}" || return 1
+    _display_teardown "${idx}" false || return 1
     _display_add "${idx}" "${resolution}"
 }
 

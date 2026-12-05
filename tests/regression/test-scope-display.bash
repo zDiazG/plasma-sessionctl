@@ -94,13 +94,14 @@ sun_state() { printf '%s/sun-%s.state\n' "${tmp}" "${1##*-}"; }
 reset_fixture() {
     jq -n --arg run "${run}" --arg inv "${primary_inv}" \
         '{schema:1,phase:"running",run:$run,sid:"2",wayland:"wayland-1",gpu:"/dev/dri/card1",
-          sunshine:{role:"igpu",profile:"performance",display:"wayland-1",invocation:$inv}}' > "${SCOPE_STATE_FILE}"
+          sunshine:{role:"igpu",profile:"performance",display:"wayland-1",audio_enabled:true,invocation:$inv}}' > "${SCOPE_STATE_FILE}"
     SUNSHINE_PERF_CONFIG="${tmp}/primary.conf"
     printf 'min_log_level = info\ncapture = kwin\noutput_name = HDMI-A-1\n' > "${SUNSHINE_PERF_CONFIG}"
     printf 'inactive\n\n' > "${out_file}"
     rm -f -- "${tmp}"/sun-*.state
     : > "${calls}"
-    fixture_listen=false; fixture_output=true; fixture_taskbar=0; fixture_helper_start=ok; fixture_krfb=ok; fixture_query=present; fixture_swap=false
+    fixture_listen=false; fixture_output=true; fixture_taskbar=0; fixture_helper_start=ok; fixture_krfb=ok; fixture_query=present; fixture_swap=false; fixture_helper_count=0
+    DISPLAY1_GPU=igpu; DISPLAY2_GPU=igpu
     rm -f -- "${DISPLAY_GPU_FILE}"; DISPLAY_GPU_TEMPORARY=false; DISPLAY1_GPU=igpu
 }
 eval "$(declare -f _scope_load | sed '1s/^_scope_load/_real_scope_load/')"
@@ -115,6 +116,7 @@ _display_adapter_for_role() {
 }
 command() { [[ "$1" == -v ]] && return 0; builtin command "$@"; }
 _display_arrange() { printf 'arrange %s\n' "$1" >> "${calls}"; }
+_display_remove_orphan_panels() { :; }
 _display_taskbar() {
     printf 'taskbar %s %s %s\n' "$1" "$2" "$3" >> "${calls}"
     [[ "${fixture_swap:-false}" != true ]] || printf 'active\nabababababababababababababababab\n' > "${out_file}"
@@ -157,7 +159,11 @@ _scope_sunshine_helper() {
         start)
             [[ "${fixture_helper_start}" != fail ]] || { printf '{"unit":"x","state":"failed","invocation":"dddddddddddddddddddddddddddddddd","recorded":true,"listeners":[]}\n' > "${sun_file}"; return 1; }
             local base=$(( 47989 + 1000 * ${srun##*-s} ))
-            printf '{"state":"active","invocation":"dddddddddddddddddddddddddddddddd","recorded":true,"listeners":[%s,%s]}\n' $(( base + 1 )) $(( base + 21 )) > "${sun_file}" ;;
+            (( fixture_helper_count += 1 ))
+            local fixture_inv=dddddddddddddddddddddddddddddddd
+            (( fixture_helper_count == 1 )) || fixture_inv=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+            (( fixture_helper_count < 3 )) || fixture_inv=ffffffffffffffffffffffffffffffff
+            printf '{"state":"active","invocation":"%s","recorded":true,"listeners":[%s,%s]}\n' "${fixture_inv}" $(( base + 1 )) $(( base + 21 )) > "${sun_file}" ;;
         stop) printf '{"state":"inactive","invocation":"","recorded":false,"listeners":[]}\n' > "${sun_file}" ;;
     esac
     jq -c --arg unit "plasmactl-sunshine-u1234-${role}@${srun}.service" '. + {unit:$unit}' "${sun_file}"
@@ -175,6 +181,7 @@ grep -Fq "helper start ${run}-s1 igpu 2 wayland-1 display1" "${calls}" || fail '
 [[ "$(jq -r '.displays["1"].output_invocation' "${SCOPE_STATE_FILE}")" == cccccccccccccccccccccccccccccccc ]] || fail 'output invocation not recorded'
 [[ "$(jq -r '.displays["1"].port' "${SCOPE_STATE_FILE}")" == 48989 ]] || fail 'port not recorded'
 grep -Fq 'ufw allow from <client-network>' "${tmp}/add.out" || fail 'next steps lack firewall guidance'
+
 listing="$(cmd_display list)"
 grep -Fq 'display 1: 1920x1080 output=active Sunshine=active port=48989' <<< "${listing}" || fail 'list does not report the stream'
 rules="$(cmd_display firewall)"
@@ -190,6 +197,37 @@ DISPLAY_PORT_BASE=50989 cmd_display list >/dev/null || fail 'list used a changed
 [[ ! -s "${calls}" ]] || fail 'duplicate add touched resources'
 cmd_display add > /dev/null || { cat "${TEST_HOME}/errors" >&2; fail 'automatic slot selection failed'; }
 [[ "$(jq -r '.displays|keys|join(",")' "${SCOPE_STATE_FILE}")" == 1,2 ]] || fail 'automatic slot was not the lowest free one'
+
+# A muted primary assigns audio to the lowest extra slot, then transfers it
+# without overlap when a lower slot is added.
+reset_fixture; DISPLAY1_GPU=dgpu; DISPLAY2_GPU=dgpu
+printf 'min_log_level = info\ncapture = kwin\noutput_name = HDMI-A-1\nstream_audio = disabled\n' > "${SUNSHINE_PERF_CONFIG}"
+jq '.sunshine.audio_enabled = false' "${SCOPE_STATE_FILE}" > "${SCOPE_STATE_FILE}.tmp" && mv -- "${SCOPE_STATE_FILE}.tmp" "${SCOPE_STATE_FILE}"
+cmd_display add 2 1920x1080 >/dev/null || fail 'display 2 did not start with muted primary audio'
+grep -Fxq 'stream_audio = enabled' "$(_display_config 2)" || fail 'first extra stream did not receive audio'
+: > "${calls}"
+cmd_display add 1 1920x1080 >/dev/null || fail 'lower audio-owner slot did not start'
+grep -Fxq 'stream_audio = enabled' "$(_display_config 1)" || fail 'lowest slot did not receive audio'
+grep -Fxq 'stream_audio = disabled' "$(_display_config 2)" || fail 'previous audio owner was not muted'
+stop_line="$(grep -n '^helper stop .*s2 ' "${calls}" | cut -d: -f1)"
+start_line="$(grep -n '^helper start .*s1 ' "${calls}" | cut -d: -f1)"
+[[ -n "${stop_line}" && -n "${start_line}" && "${stop_line}" -lt "${start_line}" ]] || fail 'new audio owner started before the old owner stopped'
+[[ "$(jq -r '.displays|keys|join(",")' "${SCOPE_STATE_FILE}")" == 1,2 ]] || fail 'audio ownership changed the display set'
+: > "${calls}"
+cmd_display remove 1 >/dev/null || fail 'audio owner removal failed'
+grep -Fxq 'stream_audio = enabled' "$(_display_config 2)" || fail 'remaining display did not take audio after owner removal'
+[[ "$(jq -r '.displays|keys|join(",")' "${SCOPE_STATE_FILE}")" == 2 ]] || fail 'audio-owner removal lost the remaining display'
+stop_line="$(grep -n '^helper stop .*s2 ' "${calls}" | cut -d: -f1)"
+start_line="$(grep -n '^helper start .*s2 ' "${calls}" | tail -n1 | cut -d: -f1)"
+[[ -n "${stop_line}" && -n "${start_line}" && "${stop_line}" -lt "${start_line}" ]] || fail 'remaining stream did not restart after owner removal'
+
+# A profile edit does not change the running primary until its managed session
+# restarts. Refuse fallback while the loaded mode and file disagree.
+reset_fixture
+printf 'min_log_level = info\ncapture = kwin\noutput_name = HDMI-A-1\nstream_audio = disabled\n' > "${SUNSHINE_PERF_CONFIG}"
+! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'stale primary audio profile was accepted'
+grep -Fq 'audio setting changed after startup' "${TEST_HOME}/errors" || fail 'stale audio refusal did not explain restart requirement'
+! grep -Eq '^(systemd-run|helper start)' "${calls}" || fail 'stale audio refusal created resources'
 
 # Removal stops Sunshine before the output and clears only its own record.
 reset_fixture
