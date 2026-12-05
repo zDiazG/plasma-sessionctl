@@ -10,6 +10,7 @@ fixture_db="${TEST_HOME}/units.json"
 fixture_log="${TEST_HOME}/operations"
 fixture_unknown=false
 fixture_escaped=false
+fixture_stop_failure=false
 escaped_unit='app-fixture\x2dname@autostart.service'
 _scope_graph_units() {
     printf '%s\n' graphical-session.target plasma-kwin_wayland.service plasma-plasmashell.service
@@ -29,12 +30,21 @@ _scope_systemctl() {
         fi
         [[ "${requested}" != denied.scope ]] || return 1
         jq -er --arg u "${requested}" '.[$u] | if . == null then error("missing fixture unit") else
-            "Id=\($u)\nLoadState=loaded\nActiveState=\(.state)\nInvocationID=\(.inv)\nMainPID=42" end' "${fixture_db}"
+            "Id=\($u)\nLoadState=loaded\nActiveState=\(.state)\nInvocationID=\(.inv)\nMainPID=\(.pid // 42)" end' "${fixture_db}"
         return $?
     fi
     printf '%s\n' "$*" >> "${fixture_log}"
     if [[ "$1" == --no-block && "$2" == stop ]]; then
-        jq --arg u "${!#}" '.[$u].state = "inactive"' "${fixture_db}" > "${fixture_db}.new"
+        local unit="${!#}"
+        if [[ "${fixture_stop_failure}" == true && "${unit}" == plasma-plasmashell.service ]]; then
+            jq --arg u "${unit}" '.[$u].state = "failed" | .[$u].pid = 0' "${fixture_db}" > "${fixture_db}.new"
+        else
+            jq --arg u "${unit}" '.[$u].state = "inactive" | .[$u].pid = 0' "${fixture_db}" > "${fixture_db}.new"
+        fi
+        mv "${fixture_db}.new" "${fixture_db}"
+    elif [[ "$1" == reset-failed ]]; then
+        local unit="$2"
+        jq --arg u "${unit}" '.[$u].state = "inactive" | .[$u].pid = 0' "${fixture_db}" > "${fixture_db}.new"
         mv "${fixture_db}.new" "${fixture_db}"
     elif [[ "$1" != set-environment && "$1" != unset-environment ]]; then
         fail "unexpected manager mutation: $*"
@@ -43,6 +53,7 @@ _scope_systemctl() {
 fixture() {
     fixture_unknown=false
     fixture_escaped=false
+    fixture_stop_failure=false
     : > "${fixture_log}"
     jq -n --arg scope "${fixture_scope}" '{
         ($scope):{state:"active",inv:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
@@ -114,6 +125,16 @@ _scope_stop || fail 'owned stop failed'
 ! grep -q external "${fixture_log}" || fail 'stop targeted an unrelated service'
 jq -e '."external.service".state == "active"' "${fixture_db}" >/dev/null || fail 'unrelated service was modified'
 ! grep -q 'environment' "${fixture_log}" || fail 'stop overwrote environment changed by another actor'
+
+# An owned service that times out while stopping is failed with no live PID.
+# Stop clears that exact invocation so restart preflight can proceed.
+fixture
+fixture_stop_failure=true
+_scope_stop || fail 'owned stop did not clean up the failed shell unit'
+grep -Fxq 'reset-failed plasma-plasmashell.service' "${fixture_log}" || fail 'failed owned unit state was not reset'
+jq -e '."plasma-plasmashell.service".state == "inactive" and ."plasma-plasmashell.service".pid == 0' \
+    "${fixture_db}" >/dev/null || fail 'failed shell unit remained active after stop'
+[[ ! -e "${SCOPE_STATE_FILE}" ]] || fail 'successful failed-unit reset retained the execution record'
 
 # Escaped systemd names must survive storage and raw tab-separated iteration.
 fixture

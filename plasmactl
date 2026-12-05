@@ -2394,6 +2394,32 @@ _scope_status() {
     fi
     return "${status}"
 }
+_scope_reset_owned_failed_units() {
+    local unit expected properties state invocation pid
+    while IFS=$'\t' read -r unit expected; do
+        [[ -n "${unit}" ]] || continue
+        properties="$(_scope_unit "${unit}")" || return 1
+        state="$(_scope_property "${properties}" ActiveState)"
+        [[ "${state}" == failed ]] || continue
+        invocation="$(_scope_property "${properties}" InvocationID)"
+        pid="$(_scope_property "${properties}" MainPID)"
+        if [[ "${invocation}" != "${expected}" || "${pid:-0}" != 0 ]]; then
+            err "Failed unit ${unit} no longer matches its stopped invocation; retaining execution state."
+            return 1
+        fi
+        _scope_systemctl reset-failed "${unit}" || {
+            err "Could not clear failed state for owned unit ${unit}; execution state retained."
+            return 1
+        }
+        properties="$(_scope_unit "${unit}")" || return 1
+        if [[ "$(_scope_property "${properties}" ActiveState)" != inactive ||
+              "$(_scope_property "${properties}" MainPID)" != 0 ]]; then
+            err "Failed unit ${unit} did not become inactive after reset; execution state retained."
+            return 1
+        fi
+        log "Cleared failed state for stopped owned unit ${unit}."
+    done < <(jq -r '.units|to_entries[]|.key + "\t" + .value' "${SCOPE_STATE_FILE}")
+}
 _scope_stop() {
     if [[ ! -e "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]]; then
         log "No managed execution is recorded; nothing to stop."
@@ -2469,6 +2495,7 @@ _scope_stop() {
         sleep 0.2
         (( ticks += 1 ))
     done
+    _scope_reset_owned_failed_units || return 1
     _scope_restore_environment || return 1
     rm -- "${SCOPE_STATE_FILE}"
     log "Owned Plasma execution stopped; unrelated process names were not signalled."
@@ -3973,16 +4000,74 @@ cmd_status() {
     _LOG_CTX="status"; cmd_status_inner
 }
 
+_doctor_repair_failed_plasma_units() {
+    [[ "${FIX_MODE}" == true ]] || return 0
+    [[ "${PLASMA_SESSION_BACKEND}" == systemd-scope ]] || {
+        _info "No automatic repair is available for the legacy backend"
+        return 0
+    }
+    if [[ -e "${SCOPE_STATE_FILE}" || -L "${SCOPE_STATE_FILE}" ]]; then
+        _warn "No unit repair attempted while a managed execution record exists"
+        return 0
+    fi
+
+    local unit properties load state pid
+    local -a units=(graphical-session.target plasma-workspace-wayland.target
+        plasma-kwin_wayland.service plasma-plasmashell.service)
+    local -a failed=()
+    for unit in "${units[@]}"; do
+        properties="$(_scope_unit "${unit}")" || {
+            err "Cannot inspect ${unit}; refusing automatic unit repair."
+            return 1
+        }
+        load="$(_scope_property "${properties}" LoadState)"
+        state="$(_scope_property "${properties}" ActiveState)"
+        pid="$(_scope_property "${properties}" MainPID)"
+        [[ "${load}" == loaded ]] || {
+            err "${unit} is not loaded; refusing automatic unit repair."
+            return 1
+        }
+        case "${state}" in
+            inactive) ;;
+            failed)
+                [[ "${pid:-0}" == 0 ]] || {
+                    _warn "${unit} still has MainPID=${pid}; no unit repair attempted"
+                    return 0
+                }
+                failed+=("${unit}") ;;
+            *)
+                _warn "${unit} is ${state}; no unit repair attempted while the desktop graph is active or changing"
+                return 0 ;;
+        esac
+    done
+    ((${#failed[@]})) || return 0
+
+    for unit in "${failed[@]}"; do
+        _scope_systemctl reset-failed "${unit}" || {
+            err "Could not clear failed state for ${unit}."
+            return 1
+        }
+        _pass "Cleared stale failed state for ${unit}"
+    done
+}
+
 cmd_doctor() {
     _LOG_CTX="doctor"
-    local failures=0 bin sid
+    local failures=0 bin sid unit properties load state repair_status=0
     resolve_plasma_drm_device >/dev/null 2>&1 || true
 
     echo ""
     printf '\033[1mplasmactl doctor v%s\033[0m\n' "${VERSION}"
     echo "───────────────────────"
-    _info "Diagnostics only; automatic repairs are not implemented"
+    if [[ "${FIX_MODE}" == true ]]; then
+        _info "Automatic repair is limited to stale failed Plasma unit state"
+    else
+        _info "Diagnostics only; pass --fix to clear eligible stale Plasma unit state"
+    fi
     echo ""
+
+    _doctor_repair_failed_plasma_units || repair_status=$?
+    (( repair_status == 0 )) || ((failures += 1))
 
     echo "Binaries"; echo "--------"
     for bin in "${REQUIRED_BINS[@]}"; do
@@ -4020,6 +4105,25 @@ cmd_doctor() {
         _fail "No usable DRM target selected"; ((failures += 1))
     fi
     _print_drm_map
+    echo ""
+
+    echo "Plasma session units"; echo "--------------------"
+    for unit in graphical-session.target plasma-workspace-wayland.target \
+        plasma-kwin_wayland.service plasma-plasmashell.service; do
+        if ! properties="$(_scope_unit "${unit}")"; then
+            _fail "${unit} state unavailable"; ((failures += 1)); continue
+        fi
+        load="$(_scope_property "${properties}" LoadState)"
+        state="$(_scope_property "${properties}" ActiveState)"
+        if [[ "${load}" != loaded ]]; then
+            _fail "${unit} load=${load:-unknown}"; ((failures += 1))
+        else
+            case "${state}" in
+                active|inactive) _pass "${unit} ${state}" ;;
+                *) _fail "${unit} ${state:-unknown}"; ((failures += 1)) ;;
+            esac
+        fi
+    done
     echo ""
 
     echo "TMUX"; echo "----"
@@ -4714,7 +4818,7 @@ Usage: plasmactl [--verbose] <command> [args]
 
 Flags:
   --verbose, -v  Extra diagnostic output
-  --fix          Compatibility flag; automatic repairs are not implemented
+  --fix          Clear stale failed state from inactive managed Plasma units
   --session-backend=legacy|systemd-scope
                  Choose the session lifecycle backend (default: legacy)
   --plasma-only  Start/restart experimental scope backend without Sunshine

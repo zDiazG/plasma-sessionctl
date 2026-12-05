@@ -155,8 +155,12 @@ plasmactl setup --user          # Prepare user configuration and profiles
 plasmactl debug                 # Print detailed runtime environment diagnostics
 ```
 
-`doctor` completes its diagnostics and returns nonzero when critical checks fail.
-`--fix` remains accepted for compatibility but performs no automatic repairs.
+`doctor` reports the state of the managed Plasma session units and returns
+nonzero when a critical check fails. `doctor --fix` clears stale failed state
+from those units only when no managed execution record exists and the desktop
+graph is inactive. It does not restart Plasma or repair other prerequisites.
+If a unit is active, still has a process, or cannot be inspected, it leaves the
+state unchanged.
 
 `session-check` queries logind and the user systemd manager. It returns `0` when
 its known prerequisites are clear, `1` when it detects a conflicting desktop or
@@ -343,6 +347,10 @@ helper keeps the same device allowlist as the primary service. Limits:
 - Run `display firewall` and open the ports from the client network only. A running slot keeps the port block it started with even if `DISPLAY_PORT_BASE` changes later.
 - `display list` exits non-zero when a slot's output was replaced or its Sunshine is not listening on its recorded ports.
 - Bare `stop` removes extra displays first. A profile restart recreates its selected streams. Without a selected profile, use `display default` to restore the configured extra slots.
+- After stopping a managed execution, `plasmactl` clears a failed state only
+  for a recorded unit whose invocation still matches and has no live process.
+  This lets a later start pass preflight without clearing an unrelated service
+  failure.
 - Two Moonlight windows can share one client profile, but a window that was open
   before the new host was added may not know it. Restart that window if the host is missing.
 - Moonlight does not choose a client monitor for a window; place windows with the client's window rules.
