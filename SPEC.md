@@ -202,11 +202,18 @@ backend with managed Sunshine. Slots 1 to 4 are allowed. Each slot owns:
   resolution and encoding GPU role (`gpu_role`). The record is written before any resource is created, so a failed
   add rolls back only what it recorded.
 
-The helper accepts the `-s<slot>` suffix on the run argument and requires the
-matching profile. It starts a stream only while a primary Sunshine of the same run
-is active and recorded under any role, so a stream can encode on the dGPU while
-the desktop and its primary stream run on the iGPU. It keeps `DevicePolicy=closed` with the same allowlist.
-Validation, naming, record files and stop identity checks are unchanged.
+The helper accepts the `-s<slot>` suffix and requires the matching fixed
+profile. The helper verifies the active permitted login and the Wayland peer
+against the managed desktop run before starting Sunshine. Extra streams can
+start without primary Sunshine. Each instance keeps the closed device
+allowlist for its encoder role. Root run records and invocation checks govern
+status and stop.
+
+Display-set profiles select membership and encoder defaults, with optional
+role overrides per stream. The controller resolves a full activation before
+changing runtime and persists the profile ID only after a successful start or
+restart. Targeted operations use the existing desktop and its recorded stream
+identities. Bare stop tears down the full managed execution.
 
 Absolute pointer devices span KWin's whole desktop. The Sunshine KMS backend
 derives its desktop bounds from real DRM connectors only, so a primary stream on
@@ -240,14 +247,14 @@ listen. A recorded slot keeps its recorded port: readiness, `display list` and
 limited to 61514 so slot 4 stays below 65536. `display list` returns failure when
 a slot's output invocation changed or its Sunshine is not active on its recorded
 invocation and listeners. The generated profile enables LAN encryption mode 1, WAN mode 2, no
-controller and no audio. It is published only when absent.
+controller. It is published only when absent; the controller updates the
+audio mode when assigning the stream its role.
 
 Stop and failed-add rollback stop a stream's Sunshine by recorded invocation
 first, then its output unit, and refuse when either invocation changed. Session
 stop removes all extra displays before the primary Sunshine. State from a
-previous boot is cleared without signalling units. Restart does not recreate
-extra displays; `display default` brings up `DISPLAY_DEFAULT_SET` (displays 1
-and 2).
+previous boot is cleared without signalling units. Profile restart recreates the selected streams. Without a profile,
+`display default` brings up the configured `DISPLAY_DEFAULT_SET`.
 
 Each slot has an encoding GPU role, `igpu` or `dgpu`, resolved in this order: a
 temporary choice in the execution record (`display_gpu`, only while the
@@ -257,9 +264,10 @@ only the Sunshine unit role, device allowlist and the profile's `adapter_name`
 change. `display gpu <N> <role>` rewrites only that `adapter_name` line and
 restarts the slot at its recorded size when it runs on the other role. `restart`
 carries temporary choices to the new execution; `stop` drops them. `plasmactl` never changes the firewall; `display firewall` prints
-the rules. Audio is not provided on extra streams: Sunshine instances share the
-user's `sink-sunshine-*` devices and default-sink switching, so per-stream audio
-needs separate evidence. Runtime evidence covers one Intel iGPU host: add, remove,
+the rules. Sunshine instances share the desktop mix. The active primary
+with audio enabled takes precedence. With no audio on the primary, the
+lowest active extra slot owns audio. The controller stops the previous
+owner before assigning audio to a replacement. Runtime evidence covers one Intel iGPU host: add, remove,
 restart and re-add, pairing that survives re-adding a slot, and two simultaneous
 1080p60 streams. On an Intel iGPU plus AMD dGPU host, the dGPU role, `display gpu`
 moves, the temporary carry over `restart` and `display default` were exercised

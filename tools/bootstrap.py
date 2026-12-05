@@ -24,7 +24,8 @@ PACKAGES = ('bash', 'python', 'coreutils', 'util-linux', 'procps-ng', 'gawk',
             'kwin', 'plasma-workspace', 'sunshine')
 PAYLOAD = ('plasmactl', 'install.sh', 'tools/bootstrap.py',
            'tools/prepare-sunshine-integration.py', 'tools/install-sunshine-integration.py',
-           'libexec/plasmactl-sunshine', 'config/systemd/plasmactl-sunshine.service.in',
+           'libexec/plasmactl-sunshine', 'libexec/plasmactl-display-sets',
+           'config/systemd/plasmactl-sunshine.service.in',
            'sunshine/plasmactl-safe.conf', 'sunshine/plasmactl-performance.conf',
            'sunshine/plasmactl-apps-safe.json', 'sunshine/plasmactl-apps-performance.json',
            'README.md', 'SPEC.md', 'LICENSE', 'CHANGELOG.md', 'docs/INSTALLATION.md')

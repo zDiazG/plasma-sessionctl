@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import pwd
 import re
+import socket
 import stat
+import struct
 import subprocess
 import sys
 
@@ -63,10 +65,74 @@ def unit_name(uid, role, run):
     return f'plasmactl-sunshine-u{uid}-{role}@{run}.service'
 
 
-def primary_ready(uid, role, base):
-    primary = unit_properties(unit_name(uid, role, base))
-    return (primary.get('ActiveState') == 'active' and primary.get('User') == str(uid)
-            and (RUNTIME / f'{uid}-{role}-{base}.env').is_file())
+def user_manager_properties(uid, account, unit, *fields):
+    """Query the caller's user manager with the caller's bus credentials."""
+    runtime = f'/run/user/{uid}'
+    argv = ['/usr/sbin/runuser', '-u', account.pw_name, '--', '/usr/bin/env',
+            f'XDG_RUNTIME_DIR={runtime}',
+            f'DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus',
+            '/usr/bin/systemctl', '--user', 'show', unit]
+    for field in fields:
+        argv.extend(('-p', field))
+    return properties(argv)
+
+
+def trusted_compositor(uid, account, base, sid, display):
+    """Prove the caller's Wayland peer belongs to the requested managed run."""
+    runtime = Path(f'/run/user/{uid}')
+    socket_path = runtime / display
+    info = socket_path.stat()
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == uid and not socket_path.is_symlink(),
+            'Wayland socket does not belong to the caller')
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(2)
+        client.connect(str(socket_path))
+        peer_pid, peer_uid, _ = struct.unpack(
+            '3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+    finally:
+        client.close()
+    require(peer_uid == uid and peer_pid > 0, 'Wayland peer is not the permitted user')
+    peer_exe = Path(f'/proc/{peer_pid}/exe')
+    peer_executable = os.readlink(peer_exe)
+    require(os.stat(peer_exe).st_uid == 0 and peer_executable in
+            ('/usr/bin/kwin_wayland', '/usr/bin/kwin_wayland_wrapper'),
+            'Wayland peer is not the trusted KWin executable')
+    peer_status = Path(f'/proc/{peer_pid}/status').read_text()
+    require(re.search(r'^Uid:\s+%d\s+%d\s+%d\s+%d$' % (uid, uid, uid, uid), peer_status, re.M),
+            'KWin peer credentials changed')
+    peer_environment = dict(entry.decode(errors='replace').split('=', 1) for entry in
+                            Path(f'/proc/{peer_pid}/environ').read_bytes().split(b'\0')
+                            if b'=' in entry)
+    require(peer_environment.get('PLASMACTL_RUN_ID') == base
+            and peer_environment.get('XDG_SESSION_ID') == sid,
+            'KWin peer does not carry the requested run and login markers')
+    scope = user_manager_properties(uid, account, f'plasmactl-plasma-{base}.scope',
+                                    'ActiveState', 'InvocationID', 'ControlGroup', 'Description')
+    require(scope.get('ActiveState') == 'active'
+            and re.fullmatch(r'[a-f0-9]{32}', scope.get('InvocationID', '')),
+            'Managed desktop scope is not active')
+    # systemd's manager supplies Description from the immutable unit invocation.
+    description = scope.get('Description', '')
+    require(description.startswith('[systemd-run] /usr/bin/env ')
+            and re.search(r'(?:^| )PLASMACTL_RUN_ID=' + re.escape(base) + r'(?: |$)', description)
+            and re.search(r'(?:^| )XDG_SESSION_ID=' + re.escape(sid) + r'(?: |$)', description),
+            'Managed desktop scope markers do not match the requested run and login')
+    group = scope.get('ControlGroup', '')
+    require(group.startswith('/user.slice/user-%d.slice/user@%d.service/' % (uid, uid))
+            and group.endswith('/plasmactl-plasma-' + base + '.scope'),
+            'Managed desktop scope belongs to another user or run')
+    kwin = user_manager_properties(uid, account, 'plasma-kwin_wayland.service',
+                                   'ActiveState', 'InvocationID', 'MainPID', 'ControlGroup')
+    require(kwin.get('ActiveState') == 'active' and kwin.get('MainPID') == str(peer_pid)
+            and re.fullmatch(r'[a-f0-9]{32}', kwin.get('InvocationID', ''))
+            and kwin.get('ControlGroup', '').startswith('/user.slice/user-%d.slice/user@%d.service/' % (uid, uid)),
+            'Wayland peer is not the active Plasma KWin service')
+    if peer_executable.endswith('_wrapper'):
+        children = Path(f'/proc/{peer_pid}/task/{peer_pid}/children').read_text().split()
+        require(any(os.readlink(f'/proc/{child}/exe') == '/usr/bin/kwin_wayland'
+                    and os.stat(f'/proc/{child}/exe').st_uid == 0 for child in children),
+                'KWin wrapper has no trusted compositor child')
 
 
 def unit_properties(unit):
@@ -192,10 +258,7 @@ def session_environment(uid, account, policy, run, role, extra):
             and login.get('TTY') == policy['tty'] and login.get('Active') == 'yes',
             'Login does not match the active permitted UID/seat/TTY')
     runtime = Path(f'/run/user/{uid}')
-    socket = runtime / display
-    info = socket.stat()
-    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == uid and not socket.is_symlink(),
-            'Wayland socket does not belong to the caller')
+    trusted_compositor(uid, account, INSTANCE_RE.fullmatch(run)[1], sid, display)
     config = Path(account.pw_dir) / '.config/sunshine' / {**PROFILES, **DISPLAY_PROFILES}[profile]
     validate_config(config, Path(account.pw_dir), uid)
     card, render = devices(policy, role)
@@ -222,12 +285,6 @@ def operate(uid, account, policy, action, run, role, extra):
         return {'unit': unit, 'card': card, 'render': render}
     if action == 'start':
         require(not active and not record.exists(), 'Run already exists; refusing adoption')
-        if INSTANCE_RE.fullmatch(run)[2]:
-            # A display stream needs the desktop run's own managed Sunshine. That
-            # desktop may run on either GPU role, so any one proven role is enough.
-            base = INSTANCE_RE.fullmatch(run)[1]
-            require(any(primary_ready(uid, primary_role, base) for primary_role in ROLES),
-                    'The desktop run has no active managed Sunshine; refusing display stream')
         values, _, _ = session_environment(uid, account, policy, run, role, extra)
         # A root-owned run record is created before activation. Failed starts retain
         # it so a later controller can inspect and stop this exact run.

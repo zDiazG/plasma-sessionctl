@@ -21,11 +21,16 @@ _display_valid_index 1 && _display_valid_index 3 || fail 'valid index rejected'
 _display_valid_index 4 || fail 'display 4 rejected'
 ! _display_valid_index 0 && ! _display_valid_index 5 && ! _display_valid_index x || fail 'bad index accepted'
 DISPLAY_GPU_FILE="${tmp}/display-gpu.json"
-[[ "$(_display_gpu_role 1)" == dgpu && "$(_display_gpu_role 2)" == igpu && "$(_display_gpu_role 3)" == igpu && "$(_display_gpu_role 4)" == dgpu ]] ||
+[[ "$(_display_gpu_role 1)" == dgpu && "$(_display_gpu_role 2)" == dgpu && "$(_display_gpu_role 3)" == dgpu && "$(_display_gpu_role 4)" == dgpu ]] ||
     fail 'configured display GPU defaults differ'
 [[ "$(_display_gpu_source 1)" == 'dgpu config' ]] || fail 'display 1 role source not reported'
 # The scenarios below were written for an iGPU display 1; the role cases set it explicitly.
 DISPLAY1_GPU=igpu
+SUNSHINE_GPU_POLICY="${tmp}/gpu-policy.json"
+jq -n --arg u "${REAL_UID}" '{schema:1,users:{($u):{gpus:{igpu:"0000:00:02.0",dgpu:"0000:03:00.0"}}}}' > "${SUNSHINE_GPU_POLICY}"
+SUNSHINE_GPU_DEFAULT=auto
+[[ "$(_sunshine_resolve_role)" == dgpu ]] || fail 'automatic Sunshine role did not prefer the dGPU'
+[[ "$(_sunshine_resolve_role igpu)" == igpu ]] || fail 'explicit Sunshine role was overridden'
 _display_valid_resolution 1920x1080 && _display_valid_resolution 1366x768 || fail 'valid resolution rejected'
 for bad in 1920 axb 100x100 99999x1080 1920x1080x2 '1920x1080;id'; do
     ! _display_valid_resolution "${bad}" || fail "resolution accepted: ${bad}"
@@ -96,6 +101,7 @@ reset_fixture() {
         '{schema:1,phase:"running",run:$run,sid:"2",wayland:"wayland-1",gpu:"/dev/dri/card1",
           sunshine:{role:"igpu",profile:"performance",display:"wayland-1",audio_enabled:true,invocation:$inv}}' > "${SCOPE_STATE_FILE}"
     SUNSHINE_PERF_CONFIG="${tmp}/primary.conf"
+    SUNSHINE_PROFILE=performance
     printf 'min_log_level = info\ncapture = kwin\noutput_name = HDMI-A-1\n' > "${SUNSHINE_PERF_CONFIG}"
     printf 'inactive\n\n' > "${out_file}"
     rm -f -- "${tmp}"/sun-*.state
@@ -149,7 +155,7 @@ _scope_sunshine_helper() {
     printf 'helper %s\n' "$*" >> "${calls}"
     local action="$1" srun="$2" role="${3:-igpu}"
     if [[ "${srun}" == "${run}" ]]; then
-        printf '{"unit":"plasmactl-sunshine-u1234-igpu@%s.service","state":"active","invocation":"%s","recorded":true,"listeners":[47990,48010]}\n' "${run}" "${primary_inv}"
+        printf '{"unit":"plasmactl-sunshine-u1234-%s@%s.service","state":"active","invocation":"%s","recorded":true,"listeners":[47990,48010]}\n' "${role}" "${run}" "${primary_inv}"
         return 0
     fi
     local sun_file; sun_file="$(sun_state "${srun}")"
@@ -181,6 +187,51 @@ grep -Fq "helper start ${run}-s1 igpu 2 wayland-1 display1" "${calls}" || fail '
 [[ "$(jq -r '.displays["1"].output_invocation' "${SCOPE_STATE_FILE}")" == cccccccccccccccccccccccccccccccc ]] || fail 'output invocation not recorded'
 [[ "$(jq -r '.displays["1"].port' "${SCOPE_STATE_FILE}")" == 48989 ]] || fail 'port not recorded'
 grep -Fq 'ufw allow from <client-network>' "${tmp}/add.out" || fail 'next steps lack firewall guidance'
+
+# A regular execution can provision independent slots with no primary stream.
+# Stop and re-add replace only that slot's invocation and state.
+reset_fixture
+jq '.sunshine = null' "${SCOPE_STATE_FILE}" > "${tmp}/state.new" && mv -- "${tmp}/state.new" "${SCOPE_STATE_FILE}"
+PLASMA_SESSION_BACKEND=systemd-scope
+_scope_stream_action slot-add '{"index":1,"resolution":"1920x1080"}' >/dev/null || fail 'slot provisioning without main failed'
+_scope_stream_action slot-add '{"index":2,"resolution":"1280x720"}' >/dev/null || { cat "${TEST_HOME}/errors" >&2; fail 'second slot provisioning without main failed'; }
+[[ "$(jq -r '.displays|keys|join(",")' "${SCOPE_STATE_FILE}")" == 1,2 ]] || fail 'per-slot state was not retained'
+[[ "$(jq -r '.displays["1"].sunshine_run' "${SCOPE_STATE_FILE}")" != "$(jq -r '.displays["2"].sunshine_run' "${SCOPE_STATE_FILE}")" ]] || fail 'slots share Sunshine run state'
+first_slot_inv="$(jq -r '.displays["1"].sunshine_invocation' "${SCOPE_STATE_FILE}")"
+_scope_stream_action slot-remove '{"index":1}' >/dev/null || fail 'slot stop without main failed'
+[[ "$(jq -r '.displays|keys|join(",")' "${SCOPE_STATE_FILE}")" == 2 ]] || fail 'slot stop removed unrelated slot state'
+_scope_stream_action slot-add '{"index":1,"resolution":"1920x1080"}' >/dev/null || fail 'slot re-add failed'
+[[ "$(jq -r '.displays["1"].sunshine_invocation' "${SCOPE_STATE_FILE}")" != "${first_slot_inv}" ]] || fail 're-added slot reused its prior invocation record'
+[[ "$(jq -r '.displays|keys|join(",")' "${SCOPE_STATE_FILE}")" == 1,2 ]] || fail 're-add duplicated per-slot state'
+
+# The primary can start over existing virtual outputs only with a named KWin
+# capture. Audio ownership moves in stop-before-start order in both directions.
+reset_fixture
+jq '.sunshine = null' "${SCOPE_STATE_FILE}" > "${tmp}/state.new" && mv -- "${tmp}/state.new" "${SCOPE_STATE_FILE}"
+cmd_display add 1 1920x1080 >/dev/null || fail 'slot setup for main lifecycle failed'
+printf 'capture = kms\noutput_name = HDMI-A-1\nstream_audio = enabled\n' > "${SUNSHINE_PERF_CONFIG}"
+: > "${calls}"
+_scope_wayland_display() { printf 'wayland-1\n'; }
+_scope_sunshine_preflight() { return 0; }
+_scope_prepare_sunshine_config() { return 0; }
+! _scope_stream_action main-start '{"profile":"performance","gpu_role":"igpu"}' >/dev/null 2>&1 || fail 'main stream started with KMS capture and virtual outputs'
+! grep -q '^helper start ' "${calls}" || fail 'invalid primary capture created a stream'
+printf 'capture = kwin\noutput_name = HDMI-A-1\nstream_audio = enabled\n' > "${SUNSHINE_PERF_CONFIG}"
+_scope_stream_action main-start '{"profile":"performance","gpu_role":"igpu"}' >/dev/null || fail 'main stream did not start over a slot'
+stop_slot_line="$(grep -n "^helper stop ${run}-s1 " "${calls}" | head -n1 | cut -d: -f1)"
+start_main_line="$(grep -n "^helper start ${run} igpu " "${calls}" | tail -n1 | cut -d: -f1)"
+[[ -n "${stop_slot_line}" && -n "${start_main_line}" && "${stop_slot_line}" -lt "${start_main_line}" ]] || fail 'primary audio started before the slot owner stopped'
+[[ "$(jq -r '.sunshine.audio_enabled' "${SCOPE_STATE_FILE}")" == true ]] || fail 'primary loaded audio mode was not recorded'
+: > "${calls}"
+_scope_stream_action main-stop '{}' >/dev/null || fail 'main stream did not stop independently'
+stop_main_line="$(grep -n "^helper stop ${run} igpu " "${calls}" | cut -d: -f1)"
+start_slot_line="$(grep -n "^helper start ${run}-s1 " "${calls}" | tail -n1 | cut -d: -f1)"
+[[ -n "${stop_main_line}" && -n "${start_slot_line}" && "${stop_main_line}" -lt "${start_slot_line}" ]] || fail 'slot audio started before primary stopped'
+[[ "$(jq -r '.sunshine.stopped' "${SCOPE_STATE_FILE}")" == true ]] || fail 'stopped primary record was not retained accurately'
+[[ "$(jq -r '.displays["1"].audio_enabled' "${SCOPE_STATE_FILE}")" == true ]] || fail 'slot did not regain recorded audio ownership'
+
+reset_fixture
+cmd_display add 1 1920x1080 >/dev/null || fail 'primary fixture display was not restored'
 
 listing="$(cmd_display list)"
 grep -Fq 'display 1: 1920x1080 output=active Sunshine=active port=48989' <<< "${listing}" || fail 'list does not report the stream'
@@ -411,7 +462,7 @@ done
 reset_fixture; fixture_listen=true
 ! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'busy port accepted'
 ! grep -Eq '^(systemd-run|helper start|systemctl)' "${calls}" || fail 'busy-port refusal created resources'
-reset_fixture; jq '.sunshine = null' "${SCOPE_STATE_FILE}" > "${tmp}/s" && mv "${tmp}/s" "${SCOPE_STATE_FILE}"
+reset_fixture; jq '.sunshine = null | .plasma_only = true' "${SCOPE_STATE_FILE}" > "${tmp}/s" && mv "${tmp}/s" "${SCOPE_STATE_FILE}"
 ! cmd_display add 1 1920x1080 >/dev/null 2>&1 || fail 'plasma-only execution accepted a display'
 reset_fixture
 rc=0; cmd_display add 7 >/dev/null 2>&1 || rc=$?; [[ "${rc}" == 2 ]] || fail 'bad index must return 2'

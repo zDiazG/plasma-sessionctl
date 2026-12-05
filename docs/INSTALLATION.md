@@ -234,15 +234,17 @@ first (for example `HDMI-A-1`, as `kscreen-doctor -o` reports) and restart the
 execution; KMS capture mis-scales absolute mouse input once a virtual output
 exists. `display add` also adds a bottom taskbar to the new output. It is best effort:
 check it after the add, and remove any orphaned panel in the panel settings if
-plasmashell reports a crash. `display add` refuses to continue unless the primary Sunshine is ready, the
-slot's ports are free and KWin reports the new output. Apply the printed firewall
+plasmashell reports a crash. `display add` refuses to continue unless the managed desktop is active, the slot's ports are free and KWin
+reports the new output. Apply the printed firewall
 rules yourself, then pair the slot as described below.
 
-To use the dGPU for a slot (`DISPLAY1_GPU` and `DISPLAY4_GPU` default to it),
+The extra slots default to the dGPU. To enable that role,
 prepare the integration with `--dgpu <PCI address>` so `/etc/plasmactl/sunshine.json`
 has a `dgpu` entry. `plasmactl display gpu` shows the effective role per slot.
-After a restart of the execution, run `plasmactl display default` to bring up
-displays 1 and 2 again.
+A profile restart recreates the selected streams. Without a profile, use
+`plasmactl display default` to start the configured extra slots. See the
+[display-set commands](../README.md#display-sets) for main-only and virtual-only
+activations.
 
 ### Pairing an extra display
 

@@ -93,6 +93,9 @@ _priv() {
 
 CONFIG_DIR="${REAL_HOME}/.config"
 CONFIG_FILE="${CONFIG_DIR}/plasmactl.conf"
+PLASMACTL_ROOT="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+# shellcheck source=libexec/plasmactl-display-sets
+source "${PLASMACTL_ROOT}/libexec/plasmactl-display-sets"
 PLASMACTL_JSON_CONFIG="${PLASMACTL_JSON_CONFIG:-${CONFIG_DIR}/plasmactl/config.json}"
 PLASMACTL_USE_JSON_CONFIG="${PLASMACTL_USE_JSON_CONFIG:-auto}" # auto|true|false
 
@@ -133,6 +136,7 @@ SUNSHINE_RESTART_ON_START="${SUNSHINE_RESTART_ON_START:-true}"
 SUNSHINE_START_MODE="${SUNSHINE_START_MODE:-systemd-run}"      # systemd-run | tmux | systemd | auto
 SUNSHINE_ARGS="${SUNSHINE_ARGS:-}"
 SUNSHINE_PROFILE="${SUNSHINE_PROFILE:-safe}"               # safe | performance | normal
+SUNSHINE_GPU_DEFAULT="${SUNSHINE_GPU_DEFAULT:-auto}"         # dgpu | igpu | auto, auto prefers dgpu
 SUNSHINE_CONFIG_PATH="${SUNSHINE_CONFIG_PATH:-}"
 SUNSHINE_ADAPTER_MODE="${SUNSHINE_ADAPTER_MODE:-auto}" # auto|selected|preserve|path|disabled
 SUNSHINE_ADAPTER_NAME="${SUNSHINE_ADAPTER_NAME:-}"
@@ -180,8 +184,8 @@ DISPLAY_ALLOW_PRIMARY_KMS="${DISPLAY_ALLOW_PRIMARY_KMS:-false}"
 # GPU that encodes each extra display (igpu|dgpu). The virtual output always
 # stays on the session compositor. `display gpu` overrides these per slot.
 DISPLAY1_GPU="${DISPLAY1_GPU:-dgpu}"
-DISPLAY2_GPU="${DISPLAY2_GPU:-igpu}"
-DISPLAY3_GPU="${DISPLAY3_GPU:-igpu}"
+DISPLAY2_GPU="${DISPLAY2_GPU:-dgpu}"
+DISPLAY3_GPU="${DISPLAY3_GPU:-dgpu}"
 DISPLAY4_GPU="${DISPLAY4_GPU:-dgpu}"
 DISPLAY_DEFAULT_SET="${DISPLAY_DEFAULT_SET:-1 2}"     # slots brought up by `display default`
 DISPLAY_GPU_TEMPORARY=false
@@ -1973,18 +1977,42 @@ _scope_sunshine_helper() {
 }
 
 _scope_sunshine_preflight() {
-    local role="$1" info
+    local role="$1" info allow_owned="${2:-false}" expected_render
     [[ -z "${SUNSHINE_ARGS}" && -z "${SUNSHINE_CONFIG_PATH}" ]] || {
         err "The scope backend uses fixed profile paths and accepts no custom Sunshine arguments."; return 1;
     }
     case "${SUNSHINE_PROFILE}" in normal|safe|performance) ;; *) err "Unsupported managed Sunshine profile."; return 1 ;; esac
     case "${role}" in igpu|dgpu) ;; *) err "Select an explicit GPU role for managed Sunshine."; return 1 ;; esac
-    [[ -z "$(_sunshine_newest_pid)" ]] || { err "An existing Sunshine process must be stopped by its owner first."; return 1; }
+    if [[ "${allow_owned}" != owned-streams ]]; then
+        [[ -z "$(_sunshine_newest_pid)" ]] || { err "An existing Sunshine process must be stopped by its owner first."; return 1; }
+    fi
     info="$(_scope_sunshine_helper check 00000000000000000000000000000000 "${role}")" || return 1
-    jq -e --arg card "${TARGET_DRM_DEVICE}" --arg render "$(_selected_render_node_plain)" \
-        '.card == $card and .render == $render' <<< "${info}" >/dev/null || {
+    expected_render="$(readlink -f -- "$(_display_adapter_for_role "${role}")")" || return 1
+    jq -e --arg render "${expected_render}" '.render == $render' <<< "${info}" >/dev/null || {
         err "Installed Sunshine device policy differs from the selected GPU."; return 1;
     }
+}
+
+# Sunshine's encoder role is independent of the DRM device that owns KWin.
+# Explicit role choices always win. Automatic plans prefer the dGPU when the
+# installed policy exposes it, then use the iGPU.
+_sunshine_resolve_role() {
+    local requested="${1:-}" configured
+    if [[ -n "${requested}" ]]; then
+        case "${requested}" in igpu|dgpu) printf '%s\n' "${requested}"; return 0 ;; *) return 2 ;; esac
+    fi
+    configured="${SUNSHINE_GPU_DEFAULT}"
+    case "${configured}" in
+        igpu|dgpu) printf '%s\n' "${configured}"; return 0 ;;
+        auto)
+            if jq -e --arg u "${REAL_UID}" '.users[$u].gpus.dgpu != null' "${SUNSHINE_GPU_POLICY}" >/dev/null 2>&1 &&
+                _display_adapter_for_role dgpu >/dev/null 2>&1; then
+                printf 'dgpu\n'
+            else
+                printf 'igpu\n'
+            fi ;;
+        *) err "SUNSHINE_GPU_DEFAULT must be igpu, dgpu, or auto."; return 2 ;;
+    esac
 }
 
 _scope_prepare_sunshine_config() {
@@ -2071,10 +2099,18 @@ _scope_start_sunshine() {
         *) err "Unsupported managed Sunshine profile."; return 1 ;;
     esac
     [[ -f "${profile_file}" && ! -L "${profile_file}" ]] || { err "Managed Sunshine profile is missing or unsafe."; return 1; }
+    if jq -e '(.displays // {}) | length > 0' "${SCOPE_STATE_FILE}" >/dev/null && ! _bool_true "${DISPLAY_ALLOW_PRIMARY_KMS}"; then
+        local capture_error
+        capture_error="$(_display_primary_capture_error "${SUNSHINE_PROFILE}")"
+        [[ -z "${capture_error}" ]] || { err "${capture_error}"; return 1; }
+    fi
+    local adapter
+    adapter="$(_display_adapter_for_role "${role}")" || { err "Cannot resolve the ${role} render node for primary Sunshine."; return 1; }
+    _scope_sync_main_adapter "${adapter}" || { err "Cannot point the primary Sunshine profile at the ${role} render node."; return 1; }
     audio_setting="$(_display_conf_get "${profile_file}" stream_audio)"
     [[ "${audio_setting,,}" == disabled ]] && audio_enabled=false
-    _scope_update --arg role "${role}" --arg profile "${SUNSHINE_PROFILE}" --arg display "${display}" --argjson audio "${audio_enabled}" \
-        '.sunshine = {role:$role,profile:$profile,display:$display,audio_enabled:$audio,invocation:null}' || return 1
+    _scope_update --arg role "${role}" --arg profile "${SUNSHINE_PROFILE}" --arg display "${display}" \
+        '.sunshine = {role:$role,profile:$profile,display:$display,audio_enabled:null,invocation:null}' || return 1
     _scope_sunshine_helper start "${run}" "${role}" "${sid}" "${display}" "${SUNSHINE_PROFILE}" >/dev/null || result=$?
     # Query even after a failed start: the manager may have activated the unit
     # before a later readiness query failed. Preserve its identity for rollback.
@@ -2085,7 +2121,10 @@ _scope_start_sunshine() {
     fi
     (( result == 0 )) || return "${result}"
     while (( ticks < WAIT_SUNSHINE_PORTS )); do
-        _scope_sunshine_ready "${info}" && return 0
+        if _scope_sunshine_ready "${info}"; then
+            _scope_update --argjson audio "${audio_enabled}" '.sunshine.audio_enabled = $audio' || return 1
+            return 0
+        fi
         [[ "$(jq -r '.state' <<< "${info}")" == active ]] || break
         sleep 1
         (( ticks += 1 ))
@@ -2152,6 +2191,7 @@ _scope_load() {
         and ((.environment_after // {})|type == "object" and all(.[]; type == "string"))
         and (.baseline_active|type == "array" and all(.[]; type == "string"))
         and (.units|type == "object")
+        and (.plasma_only == null or (.plasma_only|type == "boolean"))
         and (.units|to_entries|all(.key|test("^[a-zA-Z0-9_.@:\\\\-]+\\.(service|scope|target)$")))
         and (.units|to_entries|all(.value|type == "string" and test("^[a-f0-9]{32}$")))
         and ((.displays // {})|type == "object" and (to_entries|all(
@@ -2161,7 +2201,8 @@ _scope_load() {
             and (.value.gpu_role == null or .value.gpu_role == "igpu" or .value.gpu_role == "dgpu")
             and (.value.port|type == "number") and (.value.resolution|type == "string" and test("^[0-9]+x[0-9]+$"))
             and (.value.output_invocation == null or (.value.output_invocation|type == "string" and test("^[a-f0-9]{32}$")))
-            and (.value.sunshine_invocation == null or (.value.sunshine_invocation|type == "string" and test("^[a-f0-9]{32}$"))))))
+            and (.value.sunshine_invocation == null or (.value.sunshine_invocation|type == "string" and test("^[a-f0-9]{32}$")))
+            and (.value.audio_enabled == null or (.value.audio_enabled|type == "boolean")))))
         and ((.display_gpu // {})|type == "object" and (to_entries|all((.key|test("^[1-4]$")) and (.value == "igpu" or .value == "dgpu"))))
         and (.sunshine == null or (.sunshine|type == "object"
             and (.role == "igpu" or .role == "dgpu")
@@ -2510,8 +2551,8 @@ _scope_start_transaction() {
     [[ "${render}" =~ ^/dev/dri/renderD[0-9]+$ ]] || {
         err "No render node belongs to the selected GPU."; return 1;
     }
-    role="$(_effective_gpu_role)"
-    if _bool_true "${SUNSHINE_SUPERVISE}"; then
+    if _bool_true "${SUNSHINE_SUPERVISE}" && [[ "${PLASMA_ONLY}" != true ]]; then
+        role="$(_sunshine_resolve_role)" || return 1
         _scope_sunshine_preflight "${role}" || return 1
         _scope_prepare_sunshine_config || return 1
     fi
@@ -2522,7 +2563,8 @@ _scope_start_transaction() {
     (umask 077; set -o noclobber; jq -n --arg uid "${REAL_UID}" --arg boot "$(_scope_boot_id)" \
         --arg run "${run}" --arg sid "${sid}" --arg tty "${TTY_NAME}" --arg gpu "${TARGET_DRM_DEVICE}" \
         --arg scope "${scope}" --argjson before "${before}" --argjson baseline "${baseline}" \
-        '{schema:1,phase:"starting",uid:$uid,boot:$boot,run:$run,sid:$sid,tty:$tty,gpu:$gpu,scope:$scope,units:{},baseline_active:$baseline,environment_before:$before}' > "${SCOPE_STATE_FILE}") || return 1
+        --argjson plasma_only "${PLASMA_ONLY}" \
+        '{schema:1,phase:"starting",uid:$uid,boot:$boot,run:$run,sid:$sid,tty:$tty,gpu:$gpu,scope:$scope,units:{},baseline_active:$baseline,environment_before:$before,plasma_only:$plasma_only}' > "${SCOPE_STATE_FILE}") || return 1
     SCOPE_ATTEMPT_RUN="${run}"
     if [[ -n "${PLASMACTL_DISPLAY_GPU_CARRY:-}" ]]; then
         if jq -e "${_DISPLAY_ROLE_MAP_OK}" <<< "${PLASMACTL_DISPLAY_GPU_CARRY}" >/dev/null 2>&1; then
@@ -2577,7 +2619,9 @@ _scope_start_transaction() {
     local display
     display="$(_scope_wayland_display "${run}")" || { err "Owned Wayland endpoint is unavailable."; return 1; }
     _scope_update --arg display "${display}" '.wayland = $display' || return 1
-    if _bool_true "${SUNSHINE_SUPERVISE}"; then
+    if _bool_true "${SUNSHINE_SUPERVISE}" && [[ "${PLASMA_ONLY}" != true ]]; then
+        role="$(_sunshine_resolve_role)" || return 1
+        _display_audio_prepare_main || return 1
         _scope_start_sunshine "${run}" "${sid}" "${role}" || return 1
     fi
     _scope_update '.phase = "running"' || return 1
@@ -2613,6 +2657,81 @@ _scope_start() {
         err "Rollback could not prove or stop every component; state retained for review."
     fi
     return "${result}"
+}
+
+# Internal integration contract: _scope_stream_action ACTION PLAN_JSON.
+# ACTION is main-start, main-stop, slot-add, or slot-remove. PLAN_JSON is the
+# validated normalized plan described in docs/dev/lifecycle-display-audio.md.
+_scope_stream_action() {
+    local action="$1" plan="${2:-}" role profile idx resolution run sid wayland info result=0
+    local SUNSHINE_PROFILE="${SUNSHINE_PROFILE}"
+    [[ "${PLASMA_SESSION_BACKEND}" == systemd-scope ]] || { err "Independent streams require the systemd-scope backend."; return 1; }
+    _scope_load || return 1
+    DISPLAY_SCOPE_ACTIVE=true
+    jq -e '.phase == "running"' "${SCOPE_STATE_FILE}" >/dev/null || { err "The managed Plasma execution is not running."; return 1; }
+    run="$(jq -r '.run' "${SCOPE_STATE_FILE}")" || return 1
+    sid="$(jq -r '.sid' "${SCOPE_STATE_FILE}")" || return 1
+    wayland="$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")" || return 1
+    [[ -n "${wayland}" ]] || { err "The managed Wayland display is unavailable."; return 1; }
+    case "${action}" in
+        main-start)
+            jq -e 'type == "object" and ((.gpu_role // "") == "" or .gpu_role == "igpu" or .gpu_role == "dgpu")
+                and ((.profile // "") == "" or .profile == "normal" or .profile == "safe" or .profile == "performance")' <<< "${plan}" >/dev/null || return 2
+            jq -e '.sunshine != null and (.sunshine.stopped|not)' "${SCOPE_STATE_FILE}" >/dev/null && {
+                err "The primary Sunshine stream is already active."; return 1; }
+            role="$(jq -r '.gpu_role // empty' <<< "${plan}")"
+            role="$(_sunshine_resolve_role "${role}")" || return 1
+            profile="$(jq -r '.profile // empty' <<< "${plan}")"
+            [[ -z "${profile}" ]] || SUNSHINE_PROFILE="${profile}"
+            _scope_prepare_sunshine_config || return 1
+            if jq -e '(.displays // {}) | length > 0' "${SCOPE_STATE_FILE}" >/dev/null; then
+                DISPLAY_LIST_DEGRADED=false
+                _display_list >/dev/null || return 1
+                [[ "${DISPLAY_LIST_DEGRADED}" == false ]] || { err "A recorded display stream is not healthy; refusing another Sunshine start."; return 1; }
+                _scope_sunshine_preflight "${role}" owned-streams || return 1
+                info="$(_display_primary_capture_error "${SUNSHINE_PROFILE}")"
+                [[ -z "${info}" ]] || { err "${info}"; return 1; }
+                _display_audio_reconcile || return 1
+                _display_audio_prepare_main || return 1
+            else
+                _scope_sunshine_preflight "${role}" || return 1
+            fi
+            _scope_start_sunshine "${run}" "${sid}" "${role}" || result=$?
+            if (( result != 0 )); then
+                _scope_stop_sunshine || err "Primary Sunshine startup cleanup failed; its identity remains recorded."
+                _display_audio_reconcile || err "Audio ownership could not be restored after primary startup failed."
+                return "${result}"
+            fi
+            _display_audio_reconcile
+            ;;
+        main-stop)
+            jq -e 'type == "object"' <<< "${plan}" >/dev/null || return 2
+            if jq -e '.sunshine != null and (.sunshine.stopped|not)' "${SCOPE_STATE_FILE}" >/dev/null; then
+                _display_primary_audio_state >/dev/null || return 1
+                _scope_stop_sunshine || return 1
+            fi
+            _display_audio_reconcile
+            ;;
+        slot-add)
+            jq -e 'type == "object" and (.index|tostring|test("^[1-4]$"))
+                and (.resolution|type == "string" and test("^[0-9]{3,5}x[0-9]{3,5}$"))
+                and ((.gpu_role // "") == "" or .gpu_role == "igpu" or .gpu_role == "dgpu")' <<< "${plan}" >/dev/null || return 2
+            idx="$(jq -r '.index|tostring' <<< "${plan}")"
+            resolution="$(jq -r '.resolution' <<< "${plan}")"
+            _display_valid_resolution "${resolution}" || return 2
+            role="$(jq -r '.gpu_role // empty' <<< "${plan}")"
+            [[ -z "${role}" ]] || _display_set_role "${idx}" "${role}" true || return 1
+            _display_add "${idx}" "${resolution}"
+            ;;
+        slot-remove)
+            jq -e 'type == "object" and (.index|tostring|test("^[1-4]$"))' <<< "${plan}" >/dev/null || return 2
+            idx="$(jq -r '.index|tostring' <<< "${plan}")"
+            jq -e --arg i "${idx}" '(.displays // {})[$i] != null' "${SCOPE_STATE_FILE}" >/dev/null || {
+                err "Display ${idx} is not recorded."; return 1; }
+            _display_teardown "${idx}"
+            ;;
+        *) err "Unknown normalized stream action: ${action}"; return 2 ;;
+    esac
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2710,16 +2829,29 @@ _display_udp_ports() { local port; port="$(_display_effective_port "$1")"; print
 _display_adapter() { _display_adapter_for_role igpu; }
 
 _display_adapter_for_role() {
-    local role="$1" card pci node
-    if [[ "${role}" == dgpu ]]; then
-        pci="$(jq -r --arg u "${REAL_UID}" '.users[$u].gpus.dgpu // empty' "${SUNSHINE_GPU_POLICY}" 2>/dev/null)" || return 1
-    else
-        card="$(basename "$(jq -r '.gpu' "${SCOPE_STATE_FILE}")")" || return 1
-        pci="$(basename "$(readlink -f "/sys/class/drm/${card}/device" 2>/dev/null)")" || return 1
-    fi
+    local role="$1" pci node
+    [[ "${role}" == igpu || "${role}" == dgpu ]] || return 2
+    pci="$(jq -r --arg u "${REAL_UID}" --arg r "${role}" '.users[$u].gpus[$r] // empty' "${SUNSHINE_GPU_POLICY}" 2>/dev/null)" || return 1
     node="/dev/dri/by-path/pci-${pci}-render"
     [[ "${pci}" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ && -e "${node}" ]] || return 1
     printf '%s\n' "${node}"
+}
+
+# Main profiles remain operator-owned. Only adapter_name is managed here.
+_scope_sync_main_adapter() {
+    local adapter="$1" file tmp
+    case "${SUNSHINE_PROFILE}" in
+        normal) file="${SUNSHINE_DEFAULT_CONFIG}" ;;
+        safe) file="${SUNSHINE_SAFE_CONFIG}" ;;
+        performance) file="${SUNSHINE_PERF_CONFIG}" ;;
+        *) return 1 ;;
+    esac
+    [[ -f "${file}" && ! -L "${file}" ]] || return 1
+    grep -Fxq "adapter_name = ${adapter}" "${file}" && return 0
+    tmp="$(mktemp "${SUNSHINE_CONFIG_DIR}/.plasmactl-main.XXXXXX")" || return 1
+    awk -v a="${adapter}" '/^[[:space:]]*adapter_name[[:space:]]*=/ { if (!d) print "adapter_name = " a; d = 1; next } { print }
+        END { if (!d) print "adapter_name = " a }' "${file}" > "${tmp}" &&
+        chmod --reference="${file}" -- "${tmp}" && mv -f -- "${tmp}" "${file}" || { rm -f -- "${tmp}"; return 1; }
 }
 
 # Sunshine refuses a web UI request whose Origin is not listed, so each stream
@@ -2856,6 +2988,10 @@ _display_conf_get() {
 # Compare the profile with the mode the managed process loaded at startup.
 _display_primary_audio_state() {
     local profile file value current recorded
+    if ! jq -e '.sunshine != null and (.sunshine.stopped|not)' "${SCOPE_STATE_FILE}" >/dev/null; then
+        printf 'false\n'
+        return 0
+    fi
     profile="$(jq -r '.sunshine.profile // empty' "${SCOPE_STATE_FILE}")" || return 1
     case "${profile}" in
         normal) file="${SUNSHINE_DEFAULT_CONFIG}" ;;
@@ -2900,12 +3036,25 @@ _display_restart_sunshine_audio() {
     if [[ "$(jq -r '.state' <<< "${info}")" == active ]]; then
         [[ -n "${current}" && "${current}" == "$(jq -r --arg i "${idx}" '.displays[$i].sunshine_invocation // empty' "${SCOPE_STATE_FILE}")" ]] || {
             err "Display ${idx} Sunshine invocation changed; refusing audio restart."; return 1; }
+        local loaded configured
+        loaded="$(jq -r --arg i "${idx}" 'if .displays[$i].audio_enabled == null then "" else (.displays[$i].audio_enabled|tostring) end' "${SCOPE_STATE_FILE}")"
+        if [[ -n "${loaded}" ]]; then
+            configured="$(tr '[:upper:]' '[:lower:]' <<< "$(_display_conf_get "$(_display_config "${idx}")" stream_audio)")"
+            [[ "${configured}" == enabled ]] && configured=true || configured=false
+            [[ "${configured}" == "${loaded}" ]] || { err "Display ${idx} audio profile changed after startup; refusing audio restart."; return 1; }
+        fi
         _scope_sunshine_helper stop "$(_display_sunshine_run "${run}" "${idx}")" "${role}" "${current}" >/dev/null || return 1
     elif jq -e '.recorded' <<< "${info}" >/dev/null; then
-        err "Display ${idx} Sunshine is not active but still has a recorded unit."; return 1
+        _scope_sunshine_helper stop "$(_display_sunshine_run "${run}" "${idx}")" "${role}" "${current:-00000000000000000000000000000000}" >/dev/null || return 1
     fi
+    info="$(_display_sunshine_info "${idx}")" || return 1
+    case "$(jq -r '.state' <<< "${info}")" in
+        inactive|failed) ;;
+        *) err "Display ${idx} Sunshine did not stop before its audio mode changed."; return 1 ;;
+    esac
+    jq -e '.recorded|not' <<< "${info}" >/dev/null || { err "Display ${idx} Sunshine remains recorded after stop."; return 1; }
+    _scope_update --arg i "${idx}" '.displays[$i].sunshine_invocation = null | .displays[$i].audio_enabled = null' || return 1
     _display_sync_audio "${idx}" "${mode}" || return 1
-    _scope_update --arg i "${idx}" '.displays[$i].sunshine_invocation = null' || return 1
     _scope_sunshine_helper start "$(_display_sunshine_run "${run}" "${idx}")" "${role}" "${sid}" "${wayland}" "display${idx}" >/dev/null || result=$?
     if info="$(_display_sunshine_info "${idx}")"; then
         invocation="$(jq -r '.invocation // empty' <<< "${info}")"
@@ -2922,13 +3071,17 @@ _display_restart_sunshine_audio() {
     if (( result == 0 )) && ! _display_sunshine_ready "${idx}" "${info}"; then
         err "Display ${idx} Sunshine did not reopen its listeners after the audio change."; result=1
     fi
+    if (( result == 0 )); then
+        [[ "${mode}" == enabled ]] && current=true || current=false
+        _scope_update --arg i "${idx}" --argjson audio "${current}" '.displays[$i].audio_enabled = $audio' || result=1
+    fi
     return "${result}"
 }
 
 # The primary stream owns audio when enabled. Otherwise the lowest active extra
 # slot owns it. Disable the old owner before enabling a replacement.
 _display_audio_reconcile() {
-    local primary owner= idx mode
+    local primary owner= idx mode recorded configured
     primary="$(_display_primary_audio_state)" || return 1
     if [[ "${primary}" == false ]]; then
         owner="$(jq -r '(.displays // {}) | keys | map(tonumber) | min // empty' "${SCOPE_STATE_FILE}")" || return 1
@@ -2937,10 +3090,37 @@ _display_audio_reconcile() {
         [[ -n "${idx}" ]] || continue
         mode=disabled
         [[ "${primary}" == false && "${idx}" == "${owner}" ]] && mode=enabled
-        if [[ "$(tr '[:upper:]' '[:lower:]' <<< "$(_display_conf_get "$(_display_config "${idx}")" stream_audio)")" != "${mode}" ]]; then
+        recorded="$(jq -r --arg i "${idx}" 'if (.displays[$i]|has("audio_enabled")) then (.displays[$i].audio_enabled|tostring) else "" end' "${SCOPE_STATE_FILE}")" || return 1
+        configured="$(tr '[:upper:]' '[:lower:]' <<< "$(_display_conf_get "$(_display_config "${idx}")" stream_audio)")"
+        [[ "${configured}" == enabled ]] && configured=true || configured=false
+        if [[ -n "${recorded}" && "${configured}" != "${recorded}" ]]; then
+            err "Display ${idx} audio profile changed after startup; use the managed audio action to retry."; return 1
+        fi
+        if [[ "${recorded}" != "$([[ "${mode}" == enabled ]] && printf true || printf false)" ]]; then
             _display_restart_sunshine_audio "${idx}" "${mode}" || return 1
         fi
     done < <(jq -r '(.displays // {}) | keys | sort_by(tonumber)[]' "${SCOPE_STATE_FILE}")
+}
+
+_display_profile_audio_enabled() {
+    local profile="$1" file value
+    case "${profile}" in
+        normal) file="${SUNSHINE_DEFAULT_CONFIG}" ;;
+        safe) file="${SUNSHINE_SAFE_CONFIG}" ;;
+        performance) file="${SUNSHINE_PERF_CONFIG}" ;;
+        *) err "Unknown Sunshine profile; cannot assign an audio owner."; return 1 ;;
+    esac
+    [[ -f "${file}" && ! -L "${file}" ]] || { err "Sunshine profile is missing or unsafe."; return 1; }
+    value="$(_display_conf_get "${file}" stream_audio)"
+    [[ "${value,,}" == disabled ]] && printf 'false\n' || printf 'true\n'
+}
+
+_display_audio_prepare_main() {
+    local enabled owner
+    enabled="$(_display_profile_audio_enabled "${SUNSHINE_PROFILE}")" || return 1
+    [[ "${enabled}" == true ]] || return 0
+    owner="$(jq -r '(.displays // {}) | keys | map(tonumber) | min // empty' "${SCOPE_STATE_FILE}")" || return 1
+    [[ -z "${owner}" ]] || _display_restart_sunshine_audio "${owner}" disabled
 }
 
 # Settle existing streams and transfer ownership first if the new slot has
@@ -2963,8 +3143,8 @@ _display_audio_prepare_add() {
 }
 
 _display_primary_capture_error() {
-    local profile file capture output
-    profile="$(jq -r '.sunshine.profile // empty' "${SCOPE_STATE_FILE}")"
+    local profile="${1:-}" file capture output
+    [[ -n "${profile}" ]] || profile="$(jq -r '.sunshine.profile // empty' "${SCOPE_STATE_FILE}")"
     case "${profile}" in
         normal) file="${SUNSHINE_DEFAULT_CONFIG}" ;;
         safe) file="${SUNSHINE_SAFE_CONFIG}" ;;
@@ -3156,23 +3336,26 @@ _scope_stop_displays() {
 }
 
 _display_add() {
-    local idx="$1" resolution="$2" run role gpu_role sid wayland adapter unit srun info port ticks=0 invocation result=0 name
+    local idx="$1" resolution="$2" run role gpu_role sid wayland adapter unit srun info port ticks=0 invocation result=0 name audio_enabled=false
     run="$(jq -r '.run' "${SCOPE_STATE_FILE}")"; sid="$(jq -r '.sid' "${SCOPE_STATE_FILE}")"
     role="$(jq -r '.sunshine.role // empty' "${SCOPE_STATE_FILE}")"
     wayland="$(jq -r '.wayland // empty' "${SCOPE_STATE_FILE}")"
     jq -e '.phase == "running"' "${SCOPE_STATE_FILE}" >/dev/null || { err "The managed execution is not running."; return 1; }
-    [[ -n "${role}" && -n "${wayland}" ]] && jq -e '.sunshine != null and (.sunshine.stopped|not)' "${SCOPE_STATE_FILE}" >/dev/null || {
-        err "Extra displays need a running managed Sunshine; this execution has none."; return 1; }
+    jq -e '.plasma_only == true' "${SCOPE_STATE_FILE}" >/dev/null && {
+        err "Extra streams are disabled for a --plasma-only execution."; return 1; }
+    [[ -n "${wayland}" ]] || { err "The managed Wayland display is unavailable."; return 1; }
     if jq -e --arg i "${idx}" '(.displays // {})[$i] != null' "${SCOPE_STATE_FILE}" >/dev/null; then
         err "Display ${idx} already exists; remove it first."; return 1
     fi
     command -v "${KRFB_VIRTUALMONITOR_BIN}" >/dev/null && command -v "${KSCREEN_DOCTOR_BIN}" >/dev/null || {
         err "krfb-virtualmonitor and kscreen-doctor are required for extra displays."; return 1; }
-    info="$(_scope_sunshine_info)" || return 1
-    _scope_sunshine_ready "${info}" || { err "The primary managed Sunshine is not ready."; return 1; }
-    if ! _bool_true "${DISPLAY_ALLOW_PRIMARY_KMS}"; then
-        info="$(_display_primary_capture_error)"
-        [[ -z "${info}" ]] || { err "${info}"; return 1; }
+    if [[ -n "${role}" ]] && jq -e '.sunshine != null and (.sunshine.stopped|not)' "${SCOPE_STATE_FILE}" >/dev/null; then
+        info="$(_scope_sunshine_info)" || return 1
+        _scope_sunshine_ready "${info}" || { err "The primary managed Sunshine is not ready."; return 1; }
+        if ! _bool_true "${DISPLAY_ALLOW_PRIMARY_KMS}"; then
+            info="$(_display_primary_capture_error)"
+            [[ -z "${info}" ]] || { err "${info}"; return 1; }
+        fi
     fi
     for port in $(_display_tcp_ports "${idx}") ; do
         ! _tcp_port_listening "${port}" || { err "TCP port ${port} is already in use; display ${idx} cannot start."; return 1; }
@@ -3191,7 +3374,7 @@ _display_add() {
     _scope_update --arg i "${idx}" --arg unit "${unit}" --arg srun "${srun}" --arg res "${resolution}" \
         --argjson port "$(_display_port "${idx}")" --arg out "Virtual-${name}" --arg gpu "${gpu_role}" \
         '.displays = ((.displays // {}) + {($i): {output_unit:$unit,output_invocation:null,sunshine_run:$srun,
-            sunshine_invocation:null,port:$port,resolution:$res,output:$out,gpu_role:$gpu}})' || return 1
+            sunshine_invocation:null,audio_enabled:null,port:$port,resolution:$res,output:$out,gpu_role:$gpu}})' || return 1
 
     _display_user_env systemd-run --user --collect --quiet --unit="${unit}" \
         "--setenv=WAYLAND_DISPLAY=${wayland}" --setenv=QT_QPA_PLATFORM=wayland \
@@ -3233,6 +3416,12 @@ _display_add() {
     done
     if (( result == 0 )) && ! _display_sunshine_ready "${idx}" "${info}"; then
         err "Display ${idx} Sunshine did not open its listeners."; result=1
+    fi
+    if (( result == 0 )); then
+        local audio_setting
+        audio_setting="$(tr '[:upper:]' '[:lower:]' <<< "$(_display_conf_get "$(_display_config "${idx}")" stream_audio)")"
+        [[ "${audio_setting}" == enabled ]] && audio_enabled=true || audio_enabled=false
+        _scope_update --arg i "${idx}" --argjson audio "${audio_enabled}" '.displays[$i].audio_enabled = $audio' || result=1
     fi
     if (( result != 0 )); then
         err "Display ${idx} failed to start; rolling back its own resources."
@@ -3587,6 +3776,120 @@ cmd_restart() {
     sleep 2
     [[ "${PLASMA_ONLY}" != true ]] || args+=(--plasma-only)
     PLASMACTL_DISPLAY_GPU_CARRY="${carry}" "$0" "${args[@]}" start
+}
+
+_activation_stream_present() {
+    if [[ "$1" == main ]]; then
+        jq -e '.sunshine != null and (.sunshine.stopped|not)' "${SCOPE_STATE_FILE}" >/dev/null
+    else
+        jq -e --arg i "$1" '.displays[$i] != null' "${SCOPE_STATE_FILE}" >/dev/null
+    fi
+}
+
+_activation_stream_stop() {
+    if [[ "$1" == main ]]; then
+        _scope_stream_action main-stop '{}'
+    else
+        _scope_stream_action slot-remove "$(jq -cn --arg i "$1" '{index:$i}')"
+    fi
+}
+
+_cmd_activation_dispatch() {
+    local verb="$1" displays="${PLASMACTL_ACTIVATION_DISPLAYS_JSON:-}"
+    local plan role target resolution fresh=false
+    local -a targets=()
+    local -A roles=() resolutions=()
+    if [[ "${PLASMA_ONLY}" == true && -n "${displays}" ]]; then
+        err "A display selection cannot be combined with --plasma-only."; return 2
+    fi
+    if [[ -z "${displays}" ]]; then
+        case "${verb}" in
+            start) cmd_start ;;
+            restart) cmd_restart ;;
+            stop) cmd_stop ;;
+        esac
+        return $?
+    fi
+
+    [[ "${PLASMA_SESSION_BACKEND}" == systemd-scope ]] || {
+        err "Display sets require the systemd-scope backend."; return 2; }
+    acquire_lock || return 1
+    mapfile -t targets < <(jq -r '.[]' <<<"${displays}")
+    if [[ "${verb}" == stop ]]; then
+        _scope_load || return 1
+        for target in "${targets[@]}"; do
+            if _activation_stream_present "${target}"; then
+                _activation_stream_stop "${target}" || return $?
+            fi
+        done
+        return 0
+    fi
+
+    # Resolve every device before stopping a working execution.
+    for target in "${targets[@]}"; do
+        role="$(jq -r --arg i "${target}" '.[$i] // empty' <<<"${PLASMACTL_ACTIVATION_GPUS_JSON}")" || return 1
+        if [[ -z "${role}" && "${target}" != main && -z "${PLASMACTL_ACTIVATION_GPU}" ]]; then
+            role="$(_display_gpu_role "${target}")" || return 1
+        fi
+        roles[${target}]="$(_sunshine_resolve_role "${role:-${PLASMACTL_ACTIVATION_GPU}}")" || return $?
+        _scope_sunshine_helper check 00000000000000000000000000000000 "${roles[${target}]}" >/dev/null || return 1
+    done
+    if [[ -e "${SCOPE_STATE_FILE}" || -L "${SCOPE_STATE_FILE}" ]]; then
+        _scope_load || return 1
+        for target in "${targets[@]}"; do
+            [[ "${target}" != main ]] || continue
+            resolutions[${target}]="$(jq -r --arg i "${target}" '.displays[$i].resolution // empty' "${SCOPE_STATE_FILE}")"
+        done
+        if [[ "${PLASMACTL_PROFILE_FULL_SELECTION}" == true ]]; then
+            if [[ "${verb}" == restart ]]; then
+                _scope_stop || return $?
+            else
+                err "A managed execution is already running. Use restart to apply a full display set."
+                return 1
+            fi
+        fi
+    fi
+    if [[ ! -e "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]]; then
+        # Start Plasma with a managed run, then start exactly the selected streams.
+        SUNSHINE_SUPERVISE=false _scope_start || return $?
+        fresh=true
+    fi
+    for target in "${targets[@]}"; do
+        if _activation_stream_present "${target}"; then
+            [[ "${verb}" == restart ]] || continue
+            _activation_stream_stop "${target}" || return $?
+        fi
+        if [[ "${target}" == main ]]; then
+            plan="$(jq -cn --arg role "${roles[${target}]}" '{gpu_role:$role}')"
+            _scope_stream_action main-start "${plan}" && continue
+        else
+            resolution="${resolutions[${target}]:-${DISPLAY_RESOLUTION}}"
+            plan="$(jq -cn --arg i "${target}" --arg r "${resolution}" --arg role "${roles[${target}]}" '{index:$i,resolution:$r,gpu_role:$role}')"
+            _scope_stream_action slot-add "${plan}" && continue
+        fi
+        if [[ "${fresh}" == true ]]; then
+            _scope_stop || err "Could not roll back the new managed execution."
+        fi
+        return 1
+    done
+    display_set_record_success
+}
+
+_cmd_profile_gpu() {
+    local file tmp
+    [[ -n "${PLASMACTL_PROFILE_GPU_UPDATE}" ]] || return 2
+    acquire_lock || return 1
+    file="$(_display_sets_file)"
+    [[ -f "${file}" && ! -L "${file}" ]] || return 1
+    _display_sets_validate_file "${file}" || return $?
+    tmp="$(mktemp "${file}.XXXXXX")" || return 1
+    if ! jq -e --arg id "${PLASMACTL_DISPLAY_SET_ID}" --arg gpu "${PLASMACTL_PROFILE_GPU_UPDATE}" '
+        if any(.[]; .id == $id) then map(if .id == $id then .gpu = $gpu else . end)
+        else error("display set was removed") end
+    ' "${file}" >"${tmp}" || ! chmod --reference="${file}" "${tmp}" || ! mv -f -- "${tmp}" "${file}"; then
+        rm -f -- "${tmp}"
+        return 1
+    fi
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4460,6 +4763,8 @@ EOF_USAGE
 # ─────────────────────────────────────────────────────────────────────────────
 
 POSITIONAL=()
+_display_sets_normalize_cli "$@" || exit $?
+set -- "${DISPLAY_SET_NORMALIZED_ARGS[@]}"
 while [[ $# -gt 0 ]]; do
     case "${1}" in
         --verbose|-v) VERBOSE=true ;;
@@ -4513,6 +4818,9 @@ _validate_cli_arguments() {
             echo "ERROR: --temporary applies only to 'display gpu <1-4> <role>' and 'display default <role>'" >&2; return 2; }
     fi
     case "${command}" in
+        profile)
+            [[ -n "${PLASMACTL_PROFILE_GPU_UPDATE:-}" ]] || return 2
+            ;;
         display)
             [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: ${DISPLAY_USAGE}" >&2; return 2; }
             ;;
@@ -4552,10 +4860,11 @@ _validate_cli_arguments() {
 _validate_cli_arguments || exit $?
 
 case "${1:-}" in
-    start)      cmd_start ;;
-    stop)       cmd_stop ;;
-    restart)    cmd_restart ;;
+    start)      _cmd_activation_dispatch start ;;
+    stop)       _cmd_activation_dispatch stop ;;
+    restart)    _cmd_activation_dispatch restart ;;
     status)     cmd_status ;;
+    profile)    _cmd_profile_gpu ;;
     display)    shift; cmd_display "$@" ;;
     doctor)     cmd_doctor ;;
     detect-gpu) cmd_detect_gpu ;;

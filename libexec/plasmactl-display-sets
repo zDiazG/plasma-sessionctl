@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# Display-set storage and argument normalization for plasmactl.
+
+_display_sets_file() { printf '%s\n' "${PLASMACTL_DISPLAY_SETS_FILE:-${CONFIG_DIR}/plasmactl/display-sets.json}"; }
+_display_sets_last_file() { printf '%s\n' "${PLASMACTL_DISPLAY_SET_LAST_FILE:-${REAL_HOME}/.local/state/plasmactl/last-display-set}"; }
+
+_display_sets_validate_file() {
+    local file="${1:-$(_display_sets_file)}"
+    [[ -f "${file}" ]] || return 0
+    command -v jq >/dev/null 2>&1 || { echo '[plasmactl] ERROR: jq is required to read display sets.' >&2; return 1; }
+    jq -e '
+      type == "array" and all(.[ ];
+        type == "object" and (.id|type)=="string" and (.id|length)>0 and (.id|test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) and
+        (.title|type)=="string" and (.title|length)>0 and (.title|test("^[^\\r\\n]+$")) and
+        (.displays|type)=="array" and all(.displays[]; type=="string" and test("^(main|[1-4])$")) and
+        ((.displays|unique|length)==(.displays|length)) and
+        ((has("gpu")|not) or (.gpu=="igpu" or .gpu=="dgpu" or .gpu=="auto")) and
+        ((has("gpus")|not) or ((.gpus|type)=="object" and all(.gpus|to_entries[]; (.key|test("^(main|[1-4])$")) and (.value=="igpu" or .value=="dgpu" or .value=="auto"))))
+      ) and ([.[].id]|unique|length)==length
+    ' "${file}" >/dev/null 2>&1 || {
+        echo "[plasmactl] ERROR: Invalid display-set file: ${file}" >&2
+        return 2
+    }
+}
+
+_display_sets_lookup() {
+    local query="$1" file matches count
+    file="$(_display_sets_file)"
+    _display_sets_validate_file "${file}" || return $?
+    [[ -f "${file}" ]] || { echo "[plasmactl] ERROR: No display sets are configured." >&2; return 2; }
+    matches="$(jq -c --arg q "${query}" '[.[] | select(.id==$q or .title==$q)]' "${file}")" || return 2
+    count="$(jq 'length' <<<"${matches}")"
+    [[ "${count}" == 1 ]] || {
+        if [[ "${count}" == 0 ]]; then echo "[plasmactl] ERROR: Unknown display set: ${query}" >&2
+        else echo "[plasmactl] ERROR: Display set ID/title is ambiguous: ${query}" >&2; fi
+        return 2
+    }
+    PLASMACTL_DISPLAY_SET_JSON="$(jq -c '.[0]' <<<"${matches}")"
+    PLASMACTL_DISPLAY_SET_ID="$(jq -r '.id' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
+    PLASMACTL_DISPLAY_SET_TITLE="$(jq -r '.title' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
+    PLASMACTL_ACTIVATION_DISPLAYS_JSON="$(jq -c '.displays' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
+    PLASMACTL_ACTIVATION_GPU="$(jq -r '.gpu // empty' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
+    [[ "${PLASMACTL_ACTIVATION_GPU}" == auto ]] && PLASMACTL_ACTIVATION_GPU=''
+    PLASMACTL_ACTIVATION_GPUS_JSON="$(jq -c '.gpus // {} | with_entries(select(.value != "auto"))' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
+    [[ "$(jq '.displays|length' <<<"${PLASMACTL_DISPLAY_SET_JSON}")" -gt 0 ]] || { echo "[plasmactl] ERROR: Display set has no selected streams: ${query}" >&2; return 2; }
+    PLASMACTL_DISPLAY_SET_SELECTED=true
+}
+
+_display_sets_record_success() {
+    [[ -n "${PLASMACTL_DISPLAY_SET_ID:-}" ]] || return 0
+    local target tmp
+    target="$(_display_sets_last_file)"
+    mkdir -p -- "$(dirname -- "${target}")" || return 1
+    tmp="$(mktemp "${target}.XXXXXX")" || return 1
+    printf '%s\n' "${PLASMACTL_DISPLAY_SET_ID}" >"${tmp}" && chmod 600 "${tmp}" && mv -f -- "${tmp}" "${target}" || { rm -f -- "${tmp}"; return 1; }
+}
+
+# Retain the established public helper name used by lifecycle code.
+display_set_record_success() { _display_sets_record_success "$@"; }
+
+_display_sets_normalize_selectors() {
+    local -a in=("$@") out=() parsed=() add=() remove=() gpupairs=() merged=()
+    local token verb='' profile='' profile_explicit=false selector_kind='' selector_value='' mode='' n i explicit_gpu='' gpu_set=false
+    local -a _parts=()
+    PLASMACTL_DISPLAY_SET_JSON=''; PLASMACTL_DISPLAY_SET_ID=''; PLASMACTL_DISPLAY_SET_TITLE=''; PLASMACTL_DISPLAY_SET_SELECTED=false
+    PLASMACTL_ACTIVATION_DISPLAYS_JSON=''; PLASMACTL_ACTIVATION_GPU=''; PLASMACTL_ACTIVATION_GPUS_JSON='{}'
+    PLASMACTL_ACTIVATION_TARGETED=false; PLASMACTL_PROFILE_FULL_SELECTION=false; PLASMACTL_PROFILE_GPU_UPDATE=''
+    ((${#in[@]})) || { DISPLAY_SET_NORMALIZED_ARGS=(); return 0; }
+
+    # Keep legacy display management commands out of selector interpretation.
+    if [[ "${in[0]}" == display ]] && ((${#in[@]} > 1)); then
+        case "${in[1]}" in add|remove|list|gpu|default|firewall)
+            DISPLAY_SET_NORMALIZED_ARGS=("${in[@]}"); return 0 ;;
+        esac
+    fi
+    if [[ "${in[0]}" == --help || "${in[0]}" == -h || "${in[0]}" == help ]]; then DISPLAY_SET_NORMALIZED_ARGS=("${in[@]}"); return 0; fi
+
+    if [[ "${in[0]}" == main ]]; then
+        ((${#in[@]} >= 2)) || { echo 'ERROR: main requires start, restart, or stop' >&2; return 2; }
+        selector_kind=main; selector_value=main; out=("${in[@]:1}")
+    elif [[ "${in[0]}" == display && ${#in[@]} -ge 2 && "${in[1]}" =~ ^[1-4]$ ]]; then
+        ((${#in[@]} >= 3)) || { echo 'ERROR: display target requires start, restart, or stop' >&2; return 2; }
+        selector_kind=display; selector_value="${in[1]}"; out=("${in[@]:2}")
+    elif [[ "${in[0]}" == profile && ${#in[@]} -ge 2 && "${in[1]}" != gpu ]]; then
+        ((${#in[@]} >= 3)) || { echo 'ERROR: profile requires a name and command' >&2; return 2; }
+        selector_kind=profile; profile="${in[1]}"; profile_explicit=true; out=("${in[@]:2}")
+    elif [[ "${in[0]}" == start || "${in[0]}" == restart ]] && ((${#in[@]} >= 2)) && [[ "${in[1]}" != -* && "${in[1]}" != add && "${in[1]}" != remove ]]; then
+        selector_kind=profile; profile="${in[1]}"; profile_explicit=true; out=("${in[0]}" "${in[@]:2}")
+    else out=("${in[@]}")
+    fi
+
+    # profile NAME gpu ROLE is a configuration command, separate from lifecycle verbs.
+    if [[ "${selector_kind}" == profile && "${out[0]:-}" == gpu ]]; then
+        [[ ${#out[@]} -eq 2 && "${out[1]}" =~ ^(igpu|dgpu|auto)$ ]] || { echo 'ERROR: profile NAME gpu expects igpu, dgpu, or auto' >&2; return 2; }
+        [[ "${PLASMACTL_DISPLAY_SET_SELECTED}" == false ]] || { echo 'ERROR: profile GPU setter cannot be combined with a stored profile selector' >&2; return 2; }
+        _display_sets_lookup "${profile}" || return $?
+        PLASMACTL_PROFILE_GPU_UPDATE="${out[1]}"
+        DISPLAY_SET_NORMALIZED_ARGS=(profile "${PLASMACTL_DISPLAY_SET_ID}" gpu "${out[1]}")
+        return 0
+    fi
+
+    # The short selector forms are explicit start/stop/restart commands.
+    if [[ "${selector_kind}" == main || "${selector_kind}" == display ]]; then
+        verb="${out[0]:-}"
+        [[ "${verb}" =~ ^(start|restart|stop)$ ]] || { echo "ERROR: ${selector_kind} selector requires start, restart, or stop" >&2; return 2; }
+        parsed=("${out[@]}")
+    elif [[ "${selector_kind}" == profile ]]; then
+        verb="${out[0]:-}"
+        [[ "${verb}" =~ ^(start|restart|stop)$ ]] || { echo 'ERROR: profile selector requires start, restart, or stop' >&2; return 2; }
+        parsed=("${out[@]}")
+    else
+        parsed=("${out[@]}")
+    fi
+
+    # Flags can occur before or after lifecycle command arguments. Preserve unknown
+    # options for the main parser, while extracting only our clauses and selector.
+    out=()
+    for ((i=0; i<${#parsed[@]}; i++)); do
+        token="${parsed[i]}"
+        case "${token}" in
+            --profile)
+                (( i+1 < ${#parsed[@]} )) || { echo 'ERROR: --profile requires a name or ID' >&2; return 2; }
+                [[ "${profile_explicit}" == false ]] || { echo 'ERROR: conflicting or duplicate profile selectors' >&2; return 2; }
+                profile="${parsed[++i]}"; [[ -n "${profile}" ]] || { echo 'ERROR: --profile requires a name or ID' >&2; return 2; }; profile_explicit=true ;;
+            --profile=*)
+                token="${token#*=}"; [[ -n "${token}" && "${profile_explicit}" == false ]] || { echo 'ERROR: conflicting or empty profile selector' >&2; return 2; }
+                profile="${token}"; profile_explicit=true ;;
+            --add-display|--remove-display|add-display|remove-display|add|remove)
+                mode="${token#--}"; mode="${mode%-display}"
+                (( i+1 < ${#parsed[@]} )) || { echo "ERROR: ${token} requires at least one display" >&2; return 2; }
+                ((i++))
+                local clause_count=0 raw piece
+                while (( i < ${#parsed[@]} )); do
+                    raw="${parsed[i]}"
+                    [[ "${raw}" =~ ^[1-4](:igpu|:dgpu|:auto)?(,[1-4](:igpu|:dgpu|:auto)?)*,?$ ]] || break
+                    raw="${raw%,}"
+                    IFS=',' read -ra _parts <<<"${raw}"
+                    for piece in "${_parts[@]}"; do
+                        if [[ "${piece}" =~ ^([1-4]):(igpu|dgpu|auto)$ ]]; then
+                            [[ "${mode}" == add ]] || { echo 'ERROR: role overrides are not valid on remove' >&2; return 2; }
+                            gpupairs+=("${BASH_REMATCH[1]}=${BASH_REMATCH[2]}")
+                            piece="${BASH_REMATCH[1]}"
+                        fi
+                        if [[ "${mode}" == add ]]; then add+=("${piece}"); else remove+=("${piece}"); fi
+                        ((clause_count+=1))
+                    done
+                    ((i++))
+                done
+                ((i--))
+                (( clause_count > 0 )) || { echo "ERROR: ${token} requires valid display numbers" >&2; return 2; }
+                ;;
+            --gpu|--gpu=*)
+                [[ "${verb}" != stop ]] || { echo 'ERROR: GPU selection cannot be changed on stop' >&2; return 2; }
+                [[ "${gpu_set}" == false ]] || { echo 'ERROR: duplicate GPU selector' >&2; return 2; }
+                if [[ "${token}" == --gpu ]]; then
+                    (( i+1 < ${#parsed[@]} )) || { echo 'ERROR: --gpu requires igpu, dgpu, or auto' >&2; return 2; }
+                    explicit_gpu="${parsed[++i]}"
+                else explicit_gpu="${token#*=}"; fi
+                [[ "${explicit_gpu}" =~ ^(igpu|dgpu|auto)$ ]] || { echo 'ERROR: --gpu expects igpu, dgpu, or auto' >&2; return 2; }; gpu_set=true; out+=(--gpu "${explicit_gpu}") ;;
+            *) out+=("${token}") ;;
+        esac
+    done
+    parsed=("${out[@]}")
+
+    local verbs=0
+    for token in "${parsed[@]}"; do case "${token}" in start|stop|restart) ((verbs+=1)); verb="${token}";; esac; done
+    (( verbs <= 1 )) || { echo 'ERROR: duplicate lifecycle verbs' >&2; return 2; }
+    if [[ "${selector_kind}" == main || "${selector_kind}" == display || "${selector_kind}" == profile ]]; then
+        [[ "${parsed[0]:-}" =~ ^(start|restart|stop)$ ]] || { echo 'ERROR: selector requires a lifecycle verb' >&2; return 2; }
+        local positional_count=0
+        for token in "${parsed[@]:1}"; do [[ "${token}" == -* ]] || ((positional_count+=1)); done
+        (( positional_count == 0 )) || { echo 'ERROR: selector accepts no extra positional arguments' >&2; return 2; }
+    fi
+
+    # Selector may be written as `display N start` or profile NAME start.
+    if [[ "${selector_kind}" == main ]]; then PLASMACTL_ACTIVATION_DISPLAYS_JSON='["main"]'
+    elif [[ "${selector_kind}" == display ]]; then PLASMACTL_ACTIVATION_DISPLAYS_JSON="[\"${selector_value}\"]"
+    fi
+
+    if [[ "${verb}" == stop && ( ${#add[@]} -gt 0 || ${#remove[@]} -gt 0 || ${gpu_set} == true ) ]]; then
+        echo 'ERROR: profile/display set mutation is not valid on stop' >&2; return 2
+    fi
+
+    if [[ "${profile_explicit}" == true ]]; then _display_sets_lookup "${profile}" || return $?
+    elif [[ -z "${selector_kind}" && ( "${verb}" == start || "${verb}" == restart ) && -f "$(_display_sets_last_file)" ]]; then
+        token="$(<"$(_display_sets_last_file)")"
+        if [[ -n "${token}" ]]; then _display_sets_lookup "${token}" || return $?; fi
+    fi
+
+    if [[ "${PLASMACTL_DISPLAY_SET_SELECTED}" == true ]]; then
+        PLASMACTL_PROFILE_FULL_SELECTION=true
+    fi
+    if [[ -n "${PLASMACTL_ACTIVATION_DISPLAYS_JSON}" ]]; then PLASMACTL_ACTIVATION_TARGETED=true; fi
+    # Explicit selector outranks stored profile. An explicit main/display target
+    # still carries the stored profile ID for lifecycle bookkeeping only when none was selected.
+    if [[ "${selector_kind}" == main || "${selector_kind}" == display ]]; then
+        PLASMACTL_ACTIVATION_DISPLAYS_JSON="[\"${selector_value}\"]"
+        PLASMACTL_ACTIVATION_TARGETED=true
+        PLASMACTL_PROFILE_FULL_SELECTION=false
+    fi
+    if [[ "${selector_kind}" == profile && "${profile_explicit}" == true ]]; then PLASMACTL_PROFILE_FULL_SELECTION=true; fi
+
+    if [[ ${#add[@]} -gt 0 || ${#remove[@]} -gt 0 ]]; then
+        local base_displays='["main"]'
+        mapfile -t merged < <(jq -r '.[]' <<<"${PLASMACTL_ACTIVATION_DISPLAYS_JSON:-${base_displays}}")
+        for token in "${remove[@]}"; do
+            local -a next=(); for n in "${merged[@]}"; do [[ "${n}" == "${token}" ]] || next+=("${n}"); done; merged=("${next[@]}")
+        done
+        for token in "${add[@]}"; do [[ " ${merged[*]} " == *" ${token} "* ]] || merged+=("${token}"); done
+        ((${#merged[@]} > 0)) || { echo 'ERROR: display clauses select no streams' >&2; return 2; }
+        PLASMACTL_ACTIVATION_DISPLAYS_JSON="$(printf '%s\n' "${merged[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')"
+        PLASMACTL_PROFILE_FULL_SELECTION=true
+        for token in "${gpupairs[@]}"; do
+            [[ "${token#*=}" == auto ]] && { PLASMACTL_ACTIVATION_GPUS_JSON="$(jq -c --arg k "${token%%=*}" 'del(.[$k])' <<<"${PLASMACTL_ACTIVATION_GPUS_JSON}")"; continue; }
+            PLASMACTL_ACTIVATION_GPUS_JSON="$(jq -c --arg v "${token#*=}" --arg k "${token%%=*}" '.[$k]=$v' <<<"${PLASMACTL_ACTIVATION_GPUS_JSON}")"
+        done
+    fi
+    if [[ "${gpu_set}" == true ]]; then PLASMACTL_ACTIVATION_GPU="${explicit_gpu}"; [[ "${explicit_gpu}" == auto ]] && PLASMACTL_ACTIVATION_GPU=''; fi
+    DISPLAY_SET_NORMALIZED_ARGS=("${parsed[@]}")
+}
+
+# Translate the verb-first and short forms before parsing flags and clauses.
+_display_sets_normalize_cli() {
+    local -a args=("$@") flags=() words=()
+    local word
+    while (( ${#args[@]} )); do
+        word="${args[0]}"
+        case "${word}" in
+            --gpu|--profile)
+                (( ${#args[@]} >= 2 )) || { echo "ERROR: ${word} needs a value" >&2; return 2; }
+                if [[ "${word}" == --profile ]]; then words+=("${args[0]}" "${args[1]}")
+                else flags+=("${args[0]}" "${args[1]}"); fi
+                args=("${args[@]:2}") ;;
+            --help|-h) words+=("${word}"); args=("${args[@]:1}") ;;
+            --profile=*|--add-display|--remove-display) words+=("${word}"); args=("${args[@]:1}") ;;
+            -*) flags+=("${word}"); args=("${args[@]:1}") ;;
+            *) words+=("${word}"); args=("${args[@]:1}") ;;
+        esac
+    done
+
+    local first="${words[0]:-}" second="${words[1]:-}" third="${words[2]:-}"
+    case "${first}" in
+        start|restart|stop)
+            case "${second}" in
+                main) words=(main "${first}" "${words[@]:2}") ;;
+                display)
+                    case "${third}" in
+                        add|remove)
+                            [[ "${first}" != stop ]] || { echo 'ERROR: use stop display N' >&2; return 2; }
+                            words=("${first}" "--${third}-display" "${words[@]:3}") ;;
+                        *) words=(display "${third}" "${first}" "${words[@]:3}") ;;
+                    esac ;;
+                profile) words=(profile "${third}" "${first}" "${words[@]:3}") ;;
+            esac ;;
+        main) [[ -n "${second}" ]] || words=(main start) ;;
+        display)
+            if [[ "${second}" =~ ^[1-4]$ && -z "${third}" ]]; then words=(display "${second}" start); fi ;;
+        profile)
+            if [[ -n "${second}" && -z "${third}" ]]; then words=(profile "${second}" start); fi ;;
+        --profile|--profile=*)
+            if [[ -z "${third}" && ( "${first}" == --profile || -z "${second}" ) ]]; then words=(start "${words[@]}"); fi ;;
+        "")
+            words=(start) ;;
+        *)
+            if [[ -f "$(_display_sets_file)" ]] &&
+                jq -e --arg selector "${first}" 'any(.[]; .id == $selector or .title == $selector)' "$(_display_sets_file)" >/dev/null 2>&1; then
+                case "${first}" in
+                    bootstrap|help|status|doctor|detect-gpu|session-check|headless-check|headless-edid|list|logs|debug|cleanup|attach|sunshine-safe|sunshine-profiles|profiles|setup|config-snapshot|config-template|sanity|gpu-assert|confirm*) ;;
+                    *) words=(profile "${first}" start "${words[@]:1}") ;;
+                esac
+            fi ;;
+    esac
+    # A display clause may follow a profile or a previous clause.
+    local -a clauses=()
+    local i
+    if [[ "${words[0]:-}" == start || "${words[0]:-}" == restart ||
+          "${words[0]:-}" == profile ]]; then
+        for ((i=0; i<${#words[@]}; i++)); do
+            if [[ "${words[i]}" == display && ( "${words[i+1]:-}" == add || "${words[i+1]:-}" == remove ) ]]; then
+                i=$((i+1))
+                clauses+=("--${words[i]}-display")
+            else
+                clauses+=("${words[i]}")
+            fi
+        done
+        words=("${clauses[@]}")
+    fi
+    _display_sets_normalize_selectors "${words[@]}" || return $?
+    if [[ "${DISPLAY_SET_NORMALIZED_ARGS[0]:-}" == stop ]]; then
+        for word in "${flags[@]}"; do
+            case "${word}" in
+                --gpu|--gpu=*|--igpu|--dgpu)
+                    echo 'ERROR: GPU selection cannot be changed on stop' >&2
+                    return 2 ;;
+            esac
+        done
+    fi
+    DISPLAY_SET_NORMALIZED_ARGS+=("${flags[@]}")
+}

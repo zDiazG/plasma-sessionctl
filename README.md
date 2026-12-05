@@ -245,7 +245,7 @@ syntax checks do not establish capture, device enforcement or streaming.
 
 ### Extra displays
 
-Optional and off by default. With a running scope execution and managed Sunshine,
+Optional and off by default. With a running managed Plasma execution,
 `plasmactl display add [1-4] [WxH]` creates a virtual KWin output with
 `krfb-virtualmonitor` and starts a second managed Sunshine instance that captures
 only that output. One Plasma session, one clipboard and one set of applications
@@ -267,12 +267,54 @@ plasmactl display gpu 1 toggle
 plasmactl --temporary display gpu 1 igpu   # this activation only
 ```
 
+#### Display sets
+
+Define sets in `~/.config/plasmactl/display-sets.json`. Each entry has an ID,
+a title and a list of streams. Use `"main"` for the physical output and
+`"1"` through `"4"` for virtual slots. A set can omit the main stream.
+
+```json
+[
+  {"id":"desk","title":"Desk","displays":["main","1","2"],"gpu":"dgpu"},
+  {"id":"virtual","title":"Virtual only","displays":["1","2"],"gpus":{"2":"igpu"}}
+]
+```
+
+The optional `gpu` sets the encoder role for the set. `gpus` overrides it
+per stream. Use `profile <ID-or-title> gpu <igpu|dgpu|auto>` to change the set
+default without restarting its streams. `auto` uses the ordinary defaults.
+The compositor still follows `PLASMA_GPU_DEFAULT` and `--gpu`. Sunshine's
+`normal`, `safe` and `performance` presets remain independent of display sets.
+
+```bash
+plasmactl profile desk
+plasmactl start "Virtual only"
+plasmactl --profile desk
+plasmactl restart desk display add 3:igpu, 4 display remove 2 --verbose
+plasmactl main
+plasmactl display 2
+plasmactl stop main
+plasmactl stop display 2
+plasmactl stop profile desk
+plasmactl stop
+```
+
+Start, restart and profile selectors accept an ID or an exact title. Bare
+`plasmactl`, `start` and `restart` use the last successful profile when
+one is recorded. A full profile change with a running desktop uses `restart`.
+Targeted starts and stops keep the current desktop and other streams.
+`stop profile` stops the streams listed in that profile, and bare `stop`
+shuts down the managed Plasma session. Inline additions and removals change
+only that activation.
+
 #### Encoding GPU per display
 
-Each slot encodes on the iGPU or the dGPU. The virtual output and its capture
+The primary encoder prefers the dGPU when the installed policy enables it.
+Set `SUNSHINE_GPU_DEFAULT=igpu` to keep the primary on the iGPU. Each
+extra slot encodes on its selected GPU. The virtual output and its capture
 always stay on the session compositor; only the Sunshine encoder and its device
-allowlist move. Defaults come from `DISPLAY1_GPU=dgpu`, `DISPLAY2_GPU=igpu`,
-`DISPLAY3_GPU=igpu` and `DISPLAY4_GPU=dgpu`. `display gpu <N> <igpu|dgpu|toggle>`
+allowlist move. The four extra slots default to `dgpu`. Use `DISPLAY<N>_GPU=igpu` for
+a slot on the iGPU. `display gpu <N> <igpu|dgpu|toggle>`
 overrides a slot without editing files and restarts that display at its recorded
 size when it runs on the other GPU. The choice is kept in
 `~/.local/state/plasmactl/display-gpu.json` and wins over the config.
@@ -296,11 +338,11 @@ helper keeps the same device allowlist as the primary service. Limits:
 - The primary profile must capture through KWin: `capture = kwin` and `output_name = <primary output>` (for example `HDMI-A-1`). KMS capture only knows real connectors, so it maps absolute mouse input over the primary output alone, while KWin spreads an absolute pointer over the whole extended desktop. With KMS the cursor lands on the virtual output from about the middle of the primary window. `display add` refuses to continue until the profile is fixed; `DISPLAY_ALLOW_PRIMARY_KMS=true` skips the check. Edit the profile by hand, because `plasmactl` never rewrites an existing one.
 - `display add` also arranges the outputs: real outputs start at 0,0 and extra outputs follow to their right in slot order, because KScreen can otherwise place the new output on the left.
 - In Moonlight's absolute (remote desktop) mouse mode each window controls only its own output, so the pointer cannot cross from one window to the other. To cross, switch the window to relative (game) mouse mode and capture the pointer, or move windows with the keyboard (Meta+Shift+Arrow).
-- Extra streams carry no audio (`stream_audio = disabled`); the primary stream keeps it.
+- One stream carries the desktop mix. The primary owns audio when active and enabled. Otherwise the lowest active extra slot owns it. Ownership changes can reconnect an extra Sunshine stream while its virtual output stays up.
 - The Sunshine web UI of each stream asks for its own first username and password. Generated profiles allow its origin on `localhost`, `127.0.0.1` and the host's LAN address at creation time; after an address change, update `csrf_allowed_origins` in that profile.
 - Run `display firewall` and open the ports from the client network only. A running slot keeps the port block it started with even if `DISPLAY_PORT_BASE` changes later.
 - `display list` exits non-zero when a slot's output was replaced or its Sunshine is not listening on its recorded ports.
-- `stop` removes extra displays first. `restart` does not recreate them; run `display default` again.
+- Bare `stop` removes extra displays first. A profile restart recreates its selected streams. Without a selected profile, use `display default` to restore the configured extra slots.
 - Two Moonlight windows can share one client profile, but a window that was open
   before the new host was added may not know it. Restart that window if the host is missing.
 - Moonlight does not choose a client monitor for a window; place windows with the client's window rules.
@@ -411,8 +453,8 @@ DISPLAY_RESOLUTION=1920x1080          # default size for display add
 DISPLAY_ALLOW_PRIMARY_KMS=false        # true skips the primary capture check
 DISPLAY_PORT_BASE=47989               # primary Sunshine port; slot N uses base + 1000 * N (base <= 61514)
 DISPLAY1_GPU=dgpu                     # encoding GPU per slot (igpu|dgpu); `display gpu` overrides
-DISPLAY2_GPU=igpu
-DISPLAY3_GPU=igpu
+DISPLAY2_GPU=dgpu
+DISPLAY3_GPU=dgpu
 DISPLAY4_GPU=dgpu
 DISPLAY_DEFAULT_SET="1 2"             # slots started by `display default`
 WAIT_DISPLAY_OUTPUT=15                # seconds to wait for KWin to report the output

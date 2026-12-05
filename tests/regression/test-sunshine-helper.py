@@ -24,11 +24,53 @@ def load(path):
 
 
 helper = load(ROOT / 'libexec/plasmactl-sunshine')
+session_environment = helper.session_environment
 installer = load(ROOT / 'tools/install-sunshine-integration.py')
 prepare = load(ROOT / 'tools/prepare-sunshine-integration.py')
 
 
 class HelperArguments(unittest.TestCase):
+    def test_trusted_compositor_requires_owned_kwin_scope_and_matching_markers(self):
+        base, sid, display, uid = 'a' * 32, '2', 'wayland-1', 1234
+        scope = {'ActiveState': 'active', 'InvocationID': 'b' * 32,
+                 'ControlGroup': f'/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/'
+                 f'plasmactl-plasma-{base}.scope',
+                 'Description': f'[systemd-run] /usr/bin/env PLASMACTL_RUN_ID={base} XDG_SESSION_ID={sid} '}
+        kwin = {'ActiveState': 'active', 'InvocationID': 'c' * 32, 'MainPID': '4321',
+                'ControlGroup': f'/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/plasma-kwin_wayland.service'}
+        peer_status = f'Name:\tkwin_wayland\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n'
+        peer_environment = f'PLASMACTL_RUN_ID={base}\0XDG_SESSION_ID={sid}\0'.encode()
+        children = Path('/proc/4321/task/4321/children')
+        peer_status_path = Path('/proc/4321/status')
+        with mock.patch.object(helper.Path, 'stat', return_value=type('Stat', (), {'st_mode': __import__('stat').S_IFSOCK | 0o777, 'st_uid': uid})()), \
+                mock.patch.object(helper.Path, 'is_symlink', return_value=False), \
+                mock.patch.object(helper.socket.socket, 'connect'), \
+                mock.patch.object(helper.socket.socket, 'getsockopt', return_value=__import__('struct').pack('3i', 4321, uid, uid)), \
+                mock.patch.object(helper.Path, 'read_text', autospec=True,
+                                  side_effect=lambda p, *args, **kwargs: '9999' if p == children else peer_status if p == peer_status_path else ''), \
+                mock.patch.object(helper.Path, 'read_bytes', return_value=peer_environment), \
+                mock.patch.object(helper.os, 'stat', return_value=type('Stat', (), {'st_uid': 0})()), \
+                mock.patch.object(helper.os, 'readlink', side_effect=lambda p: '/usr/bin/kwin_wayland' if str(p).endswith('/9999/exe') else '/usr/bin/kwin_wayland_wrapper'), \
+                mock.patch.object(helper, 'user_manager_properties', side_effect=[scope, kwin]) as manager:
+            helper.trusted_compositor(uid, type('Account', (), {'pw_name': 'test'})(), base, sid, display)
+            self.assertEqual(manager.call_count, 2)
+
+        for bad_scope, bad_peer in (({**scope, 'ActiveState': 'inactive'}, (4321, uid, uid)),
+                                    ({**scope, 'Description': scope['Description'].replace('XDG_SESSION_ID=2', 'XDG_SESSION_ID=3')}, (4321, uid, uid)),
+                                    ({**scope, 'Description': scope['Description'].replace(f'PLASMACTL_RUN_ID={base}', f'PLASMACTL_RUN_ID={"d" * 32}')}, (4321, uid, uid)),
+                                    (scope, (4321, uid + 1, uid + 1))):
+            with mock.patch.object(helper.Path, 'stat', return_value=type('Stat', (), {'st_mode': __import__('stat').S_IFSOCK | 0o777, 'st_uid': uid})()), \
+                    mock.patch.object(helper.Path, 'is_symlink', return_value=False), \
+                    mock.patch.object(helper.socket.socket, 'connect'), \
+                    mock.patch.object(helper.socket.socket, 'getsockopt', return_value=__import__('struct').pack('3i', *bad_peer)), \
+                    mock.patch.object(helper.os, 'stat', return_value=type('Stat', (), {'st_uid': 0})()), \
+                    mock.patch.object(helper.os, 'readlink', return_value='/usr/bin/kwin_wayland'), \
+                    mock.patch.object(helper.Path, 'read_text', return_value=peer_status), \
+                    mock.patch.object(helper.Path, 'read_bytes', return_value=peer_environment), \
+                    mock.patch.object(helper, 'user_manager_properties', side_effect=[bad_scope, kwin]), \
+                    self.assertRaises(ValueError):
+                helper.trusted_compositor(uid, type('Account', (), {'pw_name': 'test'})(), base, sid, display)
+
     def test_repeated_device_allow_properties_preserve_the_complete_policy(self):
         text = ('LoadState=loaded\nUser=1234\nDevicePolicy=closed\n'
                 'FragmentPath=/etc/systemd/system/plasmactl-sunshine-u1234-igpu@.service\n'
@@ -208,36 +250,29 @@ class HelperLifecycle(unittest.TestCase):
         self.assertFalse(self.operate('stop', ['0' * 32])['recorded'])
         self.assertEqual(self.calls, [])
 
-    def test_display_stream_needs_the_active_primary_run_and_has_its_own_record(self):
+    def test_start_validates_compositor_before_record_and_needs_no_primary_sunshine(self):
         stream = self.run + '-s1'
-        stream_unit = helper.unit_name(1234, 'igpu', stream)
-        states = {self.unit: {'ActiveState': 'inactive', 'User': '1234'},
-                  helper.unit_name(1234, 'dgpu', self.run): {'ActiveState': 'inactive', 'User': '1234'},
-                  stream_unit: dict(self.live)}
-        helper.unit_properties.side_effect = lambda unit: dict(states[unit])
-
-        def manager(argv):
-            self.calls.append(argv)
-            states[stream_unit].update(ActiveState='active' if argv[1] == 'start' else 'inactive',
-                                       InvocationID=self.invocation)
-        helper.command.side_effect = manager
-        with self.assertRaisesRegex(ValueError, 'no active managed Sunshine'):
-            helper.operate(1234, None, {}, 'start', stream, 'igpu', ['2', 'wayland-0', 'display1'])
-        self.assertEqual(self.calls, [])
-        # An active primary unit without its root record is not proof of ownership.
-        states[self.unit] = {'ActiveState': 'active', 'User': '1234', 'InvocationID': self.invocation}
-        with self.assertRaisesRegex(ValueError, 'no active managed Sunshine'):
-            helper.operate(1234, None, {}, 'start', stream, 'igpu', ['2', 'wayland-0', 'display1'])
-        (self.runtime / f'1234-igpu-{self.run}.env').write_text('x')
-        result = helper.operate(1234, None, {}, 'start', stream, 'igpu', ['2', 'wayland-0', 'display1'])
-        self.assertEqual(result['unit'], stream_unit)
-        self.assertEqual(self.calls, [['/usr/bin/systemctl', 'start', '--', stream_unit]])
+        account = type('Account', (), {'pw_name': 'testuser', 'pw_dir': '/home/testuser'})()
+        policy = {'tty': 'tty2', 'gpus': {'igpu': '0000:00:02.0'}}
+        login = {'User': '1234', 'Seat': 'seat0', 'TTY': 'tty2', 'Active': 'yes'}
+        with mock.patch.object(helper, 'session_environment', side_effect=session_environment), \
+                mock.patch.object(helper, 'properties', return_value=login), \
+                mock.patch.object(helper, 'trusted_compositor') as compositor, \
+                mock.patch.object(helper, 'validate_config'), \
+                mock.patch.object(helper, 'devices', return_value=('/dev/dri/card0', '/dev/dri/renderD128')):
+            compositor.side_effect = ValueError('untrusted compositor')
+            with self.assertRaisesRegex(ValueError, 'untrusted compositor'):
+                helper.operate(1234, account, policy, 'start', stream, 'igpu',
+                               ['2', 'wayland-1', 'display1'])
+            self.assertFalse((self.runtime / f'1234-igpu-{stream}.env').exists())
+            self.assertEqual(self.calls, [])
+            compositor.side_effect = None
+            result = helper.operate(1234, account, policy, 'start', stream, 'igpu',
+                                    ['2', 'wayland-1', 'display1'])
+        self.assertEqual(result['unit'], helper.unit_name(1234, 'igpu', stream))
         self.assertTrue((self.runtime / f'1234-igpu-{stream}.env').is_file())
-        self.assertTrue((self.runtime / f'1234-igpu-{self.run}.env').is_file())
-        # Stopping the stream leaves the primary record alone.
-        helper.operate(1234, None, {}, 'stop', stream, 'igpu', [self.invocation])
-        self.assertFalse((self.runtime / f'1234-igpu-{stream}.env').exists())
-        self.assertTrue((self.runtime / f'1234-igpu-{self.run}.env').is_file())
+        self.assertEqual(self.calls, [['/usr/bin/systemctl', 'start', '--',
+                                      helper.unit_name(1234, 'igpu', stream)]])
 
     def test_display_four_runs_on_the_dgpu_unit_under_an_igpu_desktop(self):
         stream = self.run + '-s4'
