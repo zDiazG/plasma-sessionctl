@@ -60,6 +60,58 @@ before using the managed runtime. Initialize Sunshine credentials/pairing throug
 its supported Web UI flow once the reviewed service is running; existing
 credentials are never reset by bootstrap.
 
+## Boot recovery
+
+The managed runtime needs a real logind session on its configured physical TTY.
+A plain `getty@tty2` waits for a person to enter credentials. After a power loss
+or reboot without getty auto-login, no `tty2` logind session exists until that
+login occurs, so `plasmactl start` from SSH correctly refuses to launch KWin
+without a seat session. `doctor --fix` cannot create this session: it can only
+clear a validated prior-boot state record and eligible failed Plasma unit
+markers.
+
+For unattended recovery, configure auto-login only on the intended local TTY
+and call `plasmactl autostart` from that account's login shell. This changes the
+physical access boundary: anyone at the configured TTY receives the account's
+session. Do not configure this on a remote console or a shared/public terminal.
+Keep a separate SSH or administrative recovery path while testing.
+
+Before editing, save the exact existing getty drop-in and the user's shell
+profile. Review any existing profile logic and add the guarded hook without
+replacing unrelated entries. A systemd drop-in for `getty@tty2.service` uses
+the configured desktop account in place of `<DESKTOP_USER>`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=-/usr/bin/agetty --autologin <DESKTOP_USER> --noreset --noclear %I $TERM
+```
+
+The Zsh login profile should run the hook only when its controlling terminal is
+the configured TTY, before attaching to the existing managed tmux session:
+
+```zsh
+if [[ "$(tty 2>/dev/null)" == /dev/tty2 ]]; then
+  tmux has-session -t plasma 2>/dev/null || tmux new-session -d -s plasma
+  plasmactl autostart || print -u2 "plasmactl autostart failed; inspect doctor and the plasma tmux session"
+  exec tmux attach-session -t plasma
+fi
+```
+
+Use the actual values of `TTY_NAME`, `SESSION`, and the account shell. Do not
+install a second hook if the profile already starts or attaches the same tmux
+session. Apply the reviewed drop-in with `systemctl daemon-reload`, then restart
+only the configured getty while a separate recovery connection is available.
+Confirm that logind reports the expected UID, seat0 and TTY, `tmux` is attached,
+`plasmactl status` is healthy, and `plasmactl doctor` passes. A healthy systemd
+unit or an active Moonlight TCP listener alone does not prove a usable stream.
+
+Rollback restores the saved shell profile and exact previous getty drop-in (or
+removes only the newly-created drop-in if none existed), runs `systemctl
+daemon-reload`, and restarts that getty. Do not use `systemctl revert` if the
+unit had other drop-ins; it removes all drop-ins for that unit. Verify that
+getty is again waiting for an interactive login and SSH remains available.
+
 ## Preparation
 
 Identify the desktop UID, existing seat0 TTY login, tmux session, installed native

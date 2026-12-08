@@ -28,6 +28,7 @@ working Moonlight stream.
 - [Requirements](#requirements)
 - [Installation & Sudoers](#installation--sudoers)
 - [Usage & Commands](#usage--commands)
+- [Detailed command reference](docs/COMMANDS.md)
 - [Configuration (`plasmactl.conf`)](#configuration-plasmactlconf)
 
 ---
@@ -101,7 +102,7 @@ install packages or activate services.
 | `plasmactl bootstrap configure` | Create only absent user assets; preserve existing configuration and pairing |
 | `plasmactl bootstrap integration prepare` | Render the reviewed helper, policy, service and sudoers bundle |
 | `plasmactl bootstrap integration install` / `rollback` | Explicit privileged integration operations; never activate services |
-| `plasmactl doctor` / `session-check` / `status` | Existing prerequisite, conflict and runtime diagnostics |
+| `plasmactl doctor` / `session-check` / `status` | Prerequisite, conflict and runtime diagnostics |
 
 The default user prefix is `~/.local`; ensure `~/.local/bin` is on your PATH.
 The installed entry point links to a self-contained versioned tree, so bootstrap
@@ -135,6 +136,10 @@ is retired.
 plasmactl bootstrap plan        # Inspect installation needs without mutations
 plasmactl bootstrap configure   # Create absent configuration/assets only
 plasmactl start                 # Start using the configured backend and Sunshine setting
+plasmactl start --profile desk  # Start a named display set
+plasmactl restart --profile desk --remove-display 2  # Change this activation only
+plasmactl profile desk gpu dgpu # Save a default GPU role for that set
+plasmactl autostart             # Idempotent boot hook for the configured local TTY
 plasmactl --igpu start          # Select the integrated GPU role
 plasmactl --dgpu start          # Select the discrete GPU role
 plasmactl stop                  # Stop using the recorded/configured backend
@@ -155,12 +160,25 @@ plasmactl setup --user          # Prepare user configuration and profiles
 plasmactl debug                 # Print detailed runtime environment diagnostics
 ```
 
+Profiles group `main` and extra stream slots without changing the per-display
+management commands. A successful profile activation becomes the default for a
+later bare `start` or `restart`; `--add-display` and `--remove-display` affect
+that invocation without editing the stored profile. Stop can target the full
+execution, a profile, `main`, or one stream with `stop profile NAME`, `stop
+main`, or `stop display N`. See the [command reference](docs/COMMANDS.md) for
+accepted aliases, option order and edge cases.
+
 `doctor` reports the state of the managed Plasma session units and returns
-nonzero when a critical check fails. `doctor --fix` clears stale failed state
-from those units only when no managed execution record exists and the desktop
-graph is inactive. It does not restart Plasma or repair other prerequisites.
-If a unit is active, still has a process, or cannot be inspected, it leaves the
-state unchanged.
+nonzero when a critical check fails. `doctor --fix` removes a validated scope
+record from an earlier boot and clears eligible failed Plasma unit state when
+no managed execution or active desktop remains. It does not configure getty or
+PAM, create a logind login, or repair a missing login-shell hook. If it reports
+no session for the configured TTY, check the TTY's getty auto-login and the
+account's login-shell hook; a plain getty waiting for credentials cannot be
+repaired by clearing failed Plasma units. Automatic boot recovery requires
+both per-TTY auto-login and `plasmactl autostart` in the local login-shell hook.
+Auto-login means physical access to that TTY grants the account session. See
+[installation and recovery](docs/INSTALLATION.md#boot-recovery).
 
 `session-check` queries logind and the user systemd manager. It returns `0` when
 its known prerequisites are clear, `1` when it detects a conflicting desktop or
@@ -242,7 +260,9 @@ with all controllers stopped, rather than deleting a live lock.
 Use [the installation guide](docs/INSTALLATION.md) to render and review a
 caller-specific bundle. It contains the helper, fixed per-GPU units, policy and
 sudoers, plus a separate installer/rollback command. It does not configure or
-restart a getty. Initial support is one configured desktop UID per host.
+restart a getty. Initial support is one configured desktop UID per host. The
+optional per-TTY boot hook is documented separately in
+[boot recovery](docs/INSTALLATION.md#boot-recovery).
 
 The managed Sunshine path is a development candidate. Isolated tests and unit
 syntax checks do not establish capture, device enforcement or streaming.

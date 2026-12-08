@@ -13,4 +13,16 @@ _scope_activate_login 2 || fail 'restricted fallback failed'
 fixture_active=no
 if _scope_activate_login 999; then fail 'foreign session reached fallback'; fi
 [[ "$fixture_active" == no ]] || fail 'foreign session switched VT'
+
+SCOPE_STATE_FILE="$(mktemp)"
+printf '{"stale":true}\n' >"${SCOPE_STATE_FILE}"
+_scope_stale_boot() { return 0; }
+_scope_start_transaction() { [[ ! -e "${SCOPE_STATE_FILE}" ]]; }
+_scope_start || fail 'start did not discard validated prior-boot state before transaction'
+[[ ! -e "${SCOPE_STATE_FILE}" ]] || fail 'prior-boot scope state remained after start recovery'
+_scope_stale_boot() { return 1; }
+printf '{"current-or-invalid":true}\n' >"${SCOPE_STATE_FILE}"
+_scope_start && fail 'start discarded a state record that was not proven stale'
+[[ -f "${SCOPE_STATE_FILE}" ]] || fail 'unverified scope state was removed'
+rm -f -- "${SCOPE_STATE_FILE}"
 printf 'PASS: restricted activation fallback and session validation\n'

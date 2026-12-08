@@ -223,6 +223,7 @@ _display_sets_normalize_selectors() {
 _display_sets_normalize_cli() {
     local -a args=("$@") flags=() words=()
     local word
+    PLASMACTL_AUTOBOOT_START=false
     while (( ${#args[@]} )); do
         word="${args[0]}"
         case "${word}" in
@@ -239,6 +240,13 @@ _display_sets_normalize_cli() {
     done
 
     local first="${words[0]:-}" second="${words[1]:-}" third="${words[2]:-}"
+    if [[ "${first}" == autostart ]]; then
+        # Consumed by plasmactl's dispatcher after this sourced parser returns.
+        # shellcheck disable=SC2034
+        PLASMACTL_AUTOBOOT_START=true
+        words[0]=start
+        first=start
+    fi
     case "${first}" in
         start|restart|stop)
             case "${second}" in

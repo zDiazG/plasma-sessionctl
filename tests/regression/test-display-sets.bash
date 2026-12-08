@@ -33,6 +33,12 @@ expect_args stop
 [[ "$PLASMACTL_ACTIVATION_DISPLAYS_JSON" == '["3"]' ]] || fail 'targeted stop differs'
 ok profile desk start
 expect_args start
+PLASMACTL_AUTOBOOT_START=false
+ok autostart --profile desk
+expect_args start
+[[ "${PLASMACTL_AUTOBOOT_START}" == true && "${PLASMACTL_DISPLAY_SET_ID}" == desk ]] || fail 'autostart did not preserve profile selection or boot marker'
+ok profile desk start
+[[ "${PLASMACTL_AUTOBOOT_START}" == false ]] || fail 'normal start inherited the boot-hook marker'
 ok restart desk
 expect_args restart
 ok start --profile desk --verbose

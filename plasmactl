@@ -397,6 +397,10 @@ check_required_bins() {
 
 acquire_lock() {
     local holder=""
+    if [[ -n "${PLASMACTL_LOCK_FD:-}" && -e "/proc/$$/fd/${PLASMACTL_LOCK_FD}" ]]; then
+        return 0
+    fi
+    unset PLASMACTL_LOCK_FD
     command -v flock >/dev/null || { err "flock is required for lifecycle operations."; return 1; }
     if [[ -f "${LOCK_FILE}" ]]; then
         holder="$(cat "${LOCK_FILE}")" || return 1
@@ -2658,6 +2662,13 @@ _scope_start_transaction() {
 _scope_start() {
     local result=0 run scope properties graph unit untouched=true
     SCOPE_ATTEMPT_RUN=""
+    if [[ -e "${SCOPE_STATE_FILE}" || -L "${SCOPE_STATE_FILE}" ]] && _scope_stale_boot; then
+        rm -- "${SCOPE_STATE_FILE}" || {
+            err "Could not remove the validated scope record from a previous boot."
+            return 1
+        }
+        log "Removed validated scope record from a previous boot; no units or processes were signalled."
+    fi
     if _scope_start_transaction; then return 0; else result=$?; fi
     [[ -n "${SCOPE_ATTEMPT_RUN}" ]] || return "${result}"
     _scope_load || return "${result}"
@@ -2684,6 +2695,60 @@ _scope_start() {
         err "Rollback could not prove or stop every component; state retained for review."
     fi
     return "${result}"
+}
+
+cmd_autostart() {
+    local tty_path tty_name sid status=0
+    [[ "${PLASMA_SESSION_BACKEND}" == systemd-scope ]] || {
+        err "autostart requires PLASMA_SESSION_BACKEND=systemd-scope."
+        return 2
+    }
+    tty_path="$(tty 2>/dev/null)" || {
+        err "autostart must run from the configured local TTY login."
+        return 1
+    }
+    tty_name="${tty_path##*/}"
+    [[ "${tty_name}" == "${TTY_NAME}" ]] || {
+        err "autostart is restricted to ${TTY_NAME}; current terminal is ${tty_name}."
+        return 1
+    }
+    check_tty_session || {
+        err "No logind session exists on ${TTY_NAME}; check getty auto-login and the login-shell hook."
+        return 1
+    }
+    sid="$(get_tty_session_id)" || return 1
+    _scope_validate_login "${sid}" || {
+        err "The ${TTY_NAME} login does not match the configured user, seat, and TTY."
+        return 1
+    }
+    check_tty_seat0 || {
+        err "The ${TTY_NAME} login is not on seat0; refusing boot autostart."
+        return 1
+    }
+    acquire_lock || return 1
+
+    if [[ -e "${SCOPE_STATE_FILE}" || -L "${SCOPE_STATE_FILE}" ]]; then
+        if _scope_stale_boot; then
+            rm -- "${SCOPE_STATE_FILE}" || return 1
+            log "Removed validated scope record from a previous boot; no units or processes were signalled."
+        else
+            _scope_load || return 1
+            _scope_status || status=$?
+            if (( status == 0 )); then
+                log "Managed execution is already healthy; autostart did nothing."
+                return 0
+            fi
+            err "A current-boot managed execution is recorded but unhealthy; preserving it for review."
+            return 1
+        fi
+    fi
+
+    if ! check_tmux_session; then
+        _run_as_user "${TMUX_BIN}" new-session -d -s "${SESSION}" -c "${REAL_HOME}" || {
+            check_tmux_session || { err "Could not create the managed tmux session."; return 1; }
+        }
+    fi
+    _cmd_activation_dispatch start
 }
 
 # Internal integration contract: _scope_stream_action ACTION PLAN_JSON.
@@ -4051,23 +4116,45 @@ _doctor_repair_failed_plasma_units() {
     done
 }
 
+_doctor_clear_stale_scope_record() {
+    [[ "${FIX_MODE}" == true ]] || return 0
+    [[ -e "${SCOPE_STATE_FILE}" || -L "${SCOPE_STATE_FILE}" ]] || return 0
+    if _scope_stale_boot; then
+        rm -- "${SCOPE_STATE_FILE}" || {
+            err "Could not remove the validated scope record from a previous boot."
+            return 1
+        }
+        _pass "Removed validated scope record from a previous boot; no units or processes were signalled"
+        return 0
+    fi
+    _scope_load >/dev/null 2>&1 || _warn "Scope state is invalid for this user or boot; preserved for manual review"
+    return 0
+}
+
 cmd_doctor() {
     _LOG_CTX="doctor"
-    local failures=0 bin sid unit properties load state repair_status=0
+    local failures=0 bin sid unit properties load state
     resolve_plasma_drm_device >/dev/null 2>&1 || true
 
     echo ""
     printf '\033[1mplasmactl doctor v%s\033[0m\n' "${VERSION}"
     echo "───────────────────────"
     if [[ "${FIX_MODE}" == true ]]; then
-        _info "Automatic repair is limited to stale failed Plasma unit state"
+        _info "Repairs validated prior-boot state and stale failed Plasma unit state; it cannot create a logind login"
     else
         _info "Diagnostics only; pass --fix to clear eligible stale Plasma unit state"
     fi
     echo ""
 
-    _doctor_repair_failed_plasma_units || repair_status=$?
-    (( repair_status == 0 )) || ((failures += 1))
+    if [[ "${FIX_MODE}" == true && "${PLASMA_SESSION_BACKEND}" == systemd-scope ]]; then
+        if acquire_lock; then
+            _doctor_clear_stale_scope_record || ((failures += 1))
+            _doctor_repair_failed_plasma_units || ((failures += 1))
+        else
+            ((failures += 1))
+            _warn "No automatic repair was attempted because the lifecycle lock could not be acquired"
+        fi
+    fi
 
     echo "Binaries"; echo "--------"
     for bin in "${REQUIRED_BINS[@]}"; do
@@ -4085,6 +4172,7 @@ cmd_doctor() {
         check_tty_active && _pass "${TTY_NAME} is active on seat0" || _warn "${TTY_NAME} is not active now (active VT=$(get_active_tty_name))"
     else
         _fail "no ${TTY_NAME} session in loginctl"; ((failures += 1))
+        _warn "getty cannot create a loginctl session without an interactive or configured automatic login; verify getty auto-login and the user's login-shell hook, then rerun doctor"
     fi
     echo ""
 
@@ -4815,23 +4903,27 @@ usage() {
 plasmactl v${VERSION} — KDE Plasma / Sunshine session controller
 
 Usage: plasmactl [--verbose] <command> [args]
+       plasmactl <command> [options]
 
 Flags:
   --verbose, -v  Extra diagnostic output
-  --fix          Clear stale failed state from inactive managed Plasma units
+  --fix          Clear validated prior-boot state and eligible failed Plasma unit state
   --session-backend=legacy|systemd-scope
                  Choose the session lifecycle backend (default: legacy)
   --plasma-only  Start/restart experimental scope backend without Sunshine
+  --gpu=ROLE     Select igpu, dgpu, or auto for this activation; --igpu/--dgpu aliases
 
 Commands:
   bootstrap       plan|install|configure|integration; run bootstrap --help for options
-  start           Launch Plasma + Sunshine on selected real DRM target
-  stop            Stop Sunshine/Plasma and lock physical tmux console
-  restart         stop + start
-  status          Health check all components
-  display         Extra Moonlight displays (scope backend): add [1-4] [WxH] | remove <1-4|all> | list | firewall [1-4]
-                  | gpu [<1-4> <igpu|dgpu|toggle>] | default [igpu|dgpu]  (--temporary: this activation only)
-  doctor          Diagnose prerequisites
+  start           Start Plasma and managed streams; accepts a profile or stream-set changes
+  autostart       Idempotent boot hook; last successful profile, restricted to configured local TTY
+  stop            Stop the selected profile/stream or the full managed execution
+  restart         Stop and start; accepts the same target/profile and stream-set options
+  main            Alias for start main; also: main start|restart|stop
+  display         Extra streams: display N start|restart|stop; display add/remove still manage outputs
+  profile         Named stream set: profile NAME start|restart|stop; profile NAME gpu ROLE
+  status          Inspect managed execution state; does not prove Moonlight capture
+  doctor          Diagnose prerequisites; --fix repairs only validated safe stale state
   detect-gpu      Show DRM device map and selected target
   session-check   Inspect login and systemd conflicts before a new execution
   headless-check  Diagnose no-monitor/no-dummy KMS viability
@@ -4853,9 +4945,24 @@ Commands:
   confirm-dgpu    Alias for confirm-gpu dgpu
 
 GPU selection flags:
-  --gpu=igpu | --igpu    One-shot force integrated GPU role
-  --gpu=dgpu | --dgpu    One-shot force discrete GPU role
-  --gpu=auto             One-shot auto selection
+  --gpu=igpu | --igpu    One-shot force integrated GPU role for the selected activation
+  --gpu=dgpu | --dgpu    One-shot force discrete GPU role for the selected activation
+  --gpu=auto             Use configured per-display/default role resolution
+
+Display-set syntax (systemd-scope backend):
+  plasmactl start [--profile NAME|ID] [--add-display N[,N...]] [--remove-display N[,N...]] [--gpu ROLE]
+  plasmactl restart [same options]
+  plasmactl stop [--profile NAME|ID | main | display N]
+  plasmactl profile NAME [start|restart|stop] [display add N[,N...]] [display remove N[,N...]]
+  plasmactl main [start|restart|stop] | plasmactl display N [start|restart|stop]
+  plasmactl display gpu N igpu|dgpu|toggle | plasmactl profile NAME gpu igpu|dgpu|auto
+
+Options can appear before or after lifecycle clauses. Profile names and IDs are
+case-sensitive and must resolve to exactly one configured display set. Start
+without a profile uses the last successfully started profile; absent that, it
+uses the configured base behavior. Inline add/remove affects only that
+activation and does not rewrite the stored profile. Stop accepts no GPU or
+display-set mutation options. See docs/COMMANDS.md for examples and edge cases.
 
 Config: ${CONFIG_FILE}
 
@@ -4909,6 +5016,14 @@ while [[ $# -gt 0 ]]; do
 done
 set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
 
+if [[ "${POSITIONAL[1]:-}" == --help || "${POSITIONAL[1]:-}" == -h ]]; then
+    case "${POSITIONAL[0]:-}" in
+        start|stop|restart|autostart|display|profile|doctor|status|session-check|setup|bootstrap|help)
+            usage
+            exit 0 ;;
+    esac
+fi
+
 _validate_cli_arguments() {
     local command="${POSITIONAL[0]:-}" count=${#POSITIONAL[@]}
     if [[ "${PLASMA_ONLY}" == true ]]; then
@@ -4928,8 +5043,11 @@ _validate_cli_arguments() {
         display)
             [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: ${DISPLAY_USAGE}" >&2; return 2; }
             ;;
-        start|stop|restart|status|doctor|detect-gpu|session-check|headless-check|list|debug|cleanup|attach|sunshine-safe|sunshine-profiles|profiles|config-snapshot|config-template|sanity|confirm-igpu|confirm-dgpu|gpu-assert|--help|-h|help)
+        start|stop|restart|autostart|status|doctor|detect-gpu|session-check|headless-check|list|debug|cleanup|attach|sunshine-safe|sunshine-profiles|profiles|config-snapshot|config-template|sanity|confirm-igpu|confirm-dgpu|gpu-assert|--help|-h)
             [[ "${count}" -le 1 ]] || { echo "ERROR: '${command}' does not accept positional arguments" >&2; return 2; }
+            ;;
+        help)
+            [[ "${count}" -le 2 ]] || { echo "ERROR: help accepts at most one topic" >&2; return 2; }
             ;;
         setup)
             [[ "${count}" -le 2 ]] || { echo "ERROR: setup accepts at most one mode" >&2; return 2; }
@@ -4964,7 +5082,10 @@ _validate_cli_arguments() {
 _validate_cli_arguments || exit $?
 
 case "${1:-}" in
-    start)      _cmd_activation_dispatch start ;;
+    start)
+        if [[ "${PLASMACTL_AUTOBOOT_START:-false}" == true ]]; then cmd_autostart
+        else _cmd_activation_dispatch start; fi ;;
+    autostart)  cmd_autostart ;;
     stop)       _cmd_activation_dispatch stop ;;
     restart)    _cmd_activation_dispatch restart ;;
     status)     cmd_status ;;

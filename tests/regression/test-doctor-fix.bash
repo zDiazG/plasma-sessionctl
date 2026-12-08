@@ -25,6 +25,9 @@ _scope_systemctl() {
     reset_calls+=("${unit}")
     unit_state[${unit}]=inactive
 }
+_pass() { printf 'PASS: %s\n' "$*"; }
+_warn() { printf 'WARN: %s\n' "$*"; }
+acquire_lock() { return 0; }
 
 unit_state[plasma-plasmashell.service]=failed
 _doctor_repair_failed_plasma_units || fail 'diagnostic-only doctor failed'
@@ -34,6 +37,18 @@ FIX_MODE=true
 _doctor_repair_failed_plasma_units || fail 'doctor --fix did not clear stale failed state'
 [[ "${reset_calls[*]}" == plasma-plasmashell.service ]] || fail "unexpected reset calls: ${reset_calls[*]:-none}"
 [[ "${unit_state[plasma-plasmashell.service]}" == inactive ]] || fail 'failed unit state was not cleared'
+
+printf '{"previous":"boot"}\n' >"${SCOPE_STATE_FILE}"
+_scope_stale_boot() { return 0; }
+_doctor_clear_stale_scope_record || fail 'doctor --fix did not clear validated prior-boot state'
+[[ ! -e "${SCOPE_STATE_FILE}" ]] || fail 'prior-boot scope record remained after repair'
+_scope_stale_boot() { return 1; }
+printf '{"unverified":"record"}\n' >"${SCOPE_STATE_FILE}"
+_scope_load() { return 1; }
+_doctor_clear_stale_scope_record || fail 'doctor --fix failed while preserving unverified scope state'
+[[ -f "${SCOPE_STATE_FILE}" ]] || fail 'doctor removed an unverified scope record'
+rm -f -- "${SCOPE_STATE_FILE}"
+unset -f _scope_load
 
 reset_calls=()
 unit_state[plasma-plasmashell.service]=failed
@@ -60,7 +75,8 @@ SYSTEMCTL_BIN=doctor_fixture_systemctl
 doctor_fixture_systemctl() { [[ "$*" == 'is-active --quiet getty@tty2' ]]; }
 resolve_plasma_drm_device() { return 0; }
 _print_drm_map() { :; }
-check_tty_session() { return 0; }
+fixture_tty_session=true
+check_tty_session() { [[ "${fixture_tty_session}" == true ]]; }
 get_tty_session_id() { printf '2\n'; }
 check_tty_seat0() { return 0; }
 check_tty_active() { return 0; }
@@ -84,5 +100,12 @@ cmd_doctor >"${TEST_HOME}/doctor-fix-output" 2>&1 || doctor_status=$?
 [[ "${reset_calls[*]}" == plasma-plasmashell.service ]] || fail 'doctor --fix did not reset exactly the failed Plasma unit'
 grep -Fq 'Cleared stale failed state for plasma-plasmashell.service' "${TEST_HOME}/doctor-fix-output" ||
     fail 'doctor --fix did not report its repair'
+
+fixture_tty_session=false
+doctor_status=0
+cmd_doctor >"${TEST_HOME}/doctor-no-login-output" 2>&1 || doctor_status=$?
+[[ "${doctor_status}" == 1 ]] || fail 'doctor did not keep the missing login as a failed prerequisite'
+grep -Fq 'cannot create a loginctl session' "${TEST_HOME}/doctor-no-login-output" ||
+    fail 'doctor did not explain why --fix cannot create a local login'
 
 printf 'PASS: doctor repairs only stale failed Plasma unit state\n'
