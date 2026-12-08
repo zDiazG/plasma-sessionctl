@@ -43,6 +43,44 @@ _sudo /usr/bin/chvt 3 || sudo_status=$?
 [[ "${sudo_status}" == 17 ]] || fail 'sudo wrapper did not preserve denial status'
 unset -f sudo
 
+fixture_sessions=$'13|1000|seat0|tty2|no|closing\n19|1000|seat0|tty2|yes|active'
+fixture_loginctl() {
+    local action="${1:-}" sid row user seat tty active state
+    shift || true
+    case "${action}" in
+        list-sessions)
+            while IFS='|' read -r sid user seat tty active state; do
+                [[ -n "${sid}" ]] || continue
+                printf '%s %s whitedwarf %s 123 user %s no -\n' "${sid}" "${user}" "${seat}" "${tty}"
+            done <<<"${fixture_sessions}"
+            ;;
+        show-session)
+            sid="${1:?}"; shift
+            row="$(awk -F '|' -v wanted="${sid}" '$1 == wanted { print; exit }' <<<"${fixture_sessions}")"
+            [[ -n "${row}" ]] || return 1
+            IFS='|' read -r sid user seat tty active state <<<"${row}"
+            printf 'User=%s\nSeat=%s\nTTY=%s\nActive=%s\nState=%s\n' "${user}" "${seat}" "${tty}" "${active}" "${state}"
+            ;;
+        *) return 2 ;;
+    esac
+}
+LOGINCTL_BIN=fixture_loginctl
+TTY_NAME=tty2
+REAL_UID=1000
+[[ "$(get_tty_session_id)" == 19 ]] || fail 'TTY session selection chose a closing login over the active session'
+fixture_sessions='19|1000|seat0|tty2|no|online'
+[[ "$(get_tty_session_id)" == 19 ]] || fail 'TTY session selection rejected a sole inactive live login'
+fixture_sessions+=$'\n20|1000|seat0|tty2|no|online'
+if get_tty_session_id >/dev/null; then fail 'TTY session selection guessed between multiple inactive logins'; fi
+fixture_sessions+=$'\n21|1000|seat0|tty2|yes|active'
+[[ "$(get_tty_session_id)" == 21 ]] || fail 'TTY session selection did not prefer the unique active login'
+fixture_sessions='22|999|seat0|tty2|yes|active'
+if get_tty_session_id >/dev/null; then fail 'TTY session selection accepted a different user'; fi
+fixture_sessions='23|1000|seat1|tty2|yes|active'
+if get_tty_session_id >/dev/null; then fail 'TTY session selection accepted a different seat'; fi
+unset -f fixture_loginctl
+LOGINCTL_BIN="$(command -v loginctl)"
+
 doctor_status=0
 env -i HOME="${TEST_HOME}/doctor-home" USER="${USER}" PATH=/usr/bin:/bin \
     PLASMACTL_REPO_ROOT="${PLASMACTL_REPO_ROOT}" bash --noprofile --norc -c '

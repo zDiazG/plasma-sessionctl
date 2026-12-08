@@ -437,7 +437,32 @@ release_lock() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 get_tty_session_id() {
-    "${LOGINCTL_BIN}" list-sessions --no-legend 2>/dev/null | awk -v tty="${TTY_NAME}" '$7==tty {print $1; exit}'
+    local candidate properties user seat tty active state selected='' fallback='' count=0 active_count=0
+    while read -r candidate _; do
+        [[ -n "${candidate}" ]] || continue
+        properties="$("${LOGINCTL_BIN}" show-session "${candidate}" -p User -p Seat -p TTY -p Active -p State 2>/dev/null)" || continue
+        user="$(_scope_property "${properties}" User)"
+        seat="$(_scope_property "${properties}" Seat)"
+        tty="$(_scope_property "${properties}" TTY)"
+        active="$(_scope_property "${properties}" Active)"
+        state="$(_scope_property "${properties}" State)"
+        [[ "${user}" == "${REAL_UID}" && "${seat}" == seat0 && "${tty}" == "${TTY_NAME}" ]] || continue
+        case "${state}" in active|online) ;; *) continue ;; esac
+        ((count += 1))
+        fallback="${candidate}"
+        if [[ "${active}" == yes ]]; then
+            ((active_count += 1))
+            selected="${candidate}"
+        fi
+    done < <("${LOGINCTL_BIN}" list-sessions --no-legend 2>/dev/null)
+
+    if (( active_count == 1 )); then
+        printf '%s\n' "${selected}"
+    elif (( active_count == 0 && count == 1 )); then
+        printf '%s\n' "${fallback}"
+    else
+        return 1
+    fi
 }
 
 check_tty_session() {
@@ -4191,7 +4216,7 @@ cmd_doctor() {
         check_tty_seat0 && _pass "${TTY_NAME} on seat0" || { _fail "${TTY_NAME} not on seat0"; ((failures += 1)); }
         check_tty_active && _pass "${TTY_NAME} is active on seat0" || _warn "${TTY_NAME} is not active now (active VT=$(get_active_tty_name))"
     else
-        _fail "no ${TTY_NAME} session in loginctl"; ((failures += 1))
+        _fail "no unique usable ${TTY_NAME} session in loginctl"; ((failures += 1))
         _warn "plasmactl --fix cannot create a loginctl/PAM session or restart getty; inspect 'journalctl -b -u getty@${TTY_NAME}.service' and establish the local login first"
         _info "The configured plasmactl autostart hook runs from that local login; SSH cannot substitute for it"
     fi
