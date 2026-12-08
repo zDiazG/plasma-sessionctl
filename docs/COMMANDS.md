@@ -28,8 +28,9 @@ Profile names and IDs are case-sensitive. Either may be used wherever `NAME`
 or `ID` appears. A selector that matches more than one profile by ID/title is
 rejected as ambiguous. The profile file is
 `~/.config/plasmactl/display-sets.json`; each entry has an `id`, a customizable
-`title`, a non-empty `displays` array, and optional `gpu` and per-display `gpus`
-roles. Display identifiers are `main` and slots `1` through `4`.
+`title`, a non-empty `displays` array, optional `plasma_gpu` for the KWin
+compositor, `gpu` for Sunshine streams, and per-display `gpus` stream roles.
+Display identifiers are `main` and slots `1` through `4`.
 
 ## Equivalent selector forms
 
@@ -87,11 +88,15 @@ Use `--gpu` to set the one-shot role for the activation's default resolution:
 ```bash
 plasmactl start --profile desk --gpu dgpu
 plasmactl start --gpu=igpu --add-display 3
-plasmactl profile desk gpu dgpu
+plasmactl profile desk gpu dgpu       # Default Sunshine stream role
+plasmactl profile desk graphics dgpu  # KWin compositor role
 ```
 
-The `profile NAME gpu ROLE` command updates the saved profile. For a temporary
-change to an extra output, use `plasmactl display gpu N ROLE --temporary`; the
+The `profile NAME gpu ROLE` command updates the saved Sunshine stream role;
+`profile NAME graphics ROLE` updates the saved KWin compositor role. The
+`plasma_gpu` property does not override explicit `--gpu` or the host's GPU
+default when set to `auto`. For a temporary change to an extra output, use
+`plasmactl display gpu N ROLE --temporary`; the
 temporary flag is also accepted by `display default ROLE --temporary`. Without
 `--temporary`, `display gpu` persists the output role.
 
@@ -118,11 +123,13 @@ set; it is not a named display-set profile. `--temporary` is valid only for
 ## GPU and other global options
 
 `--gpu=igpu`, `--gpu=dgpu`, `--gpu=auto`, `--igpu` and `--dgpu` apply to one
-activation. For a display set, per-display `gpus` values take precedence. The
-explicit one-shot `--gpu` role overrides the set-wide `gpu` value; if neither
-is set, the controller uses the configured display role. An explicit
-per-display role in an add clause overrides those selections for that display.
-Availability and installed helper policy are checked before lifecycle changes.
+activation. For Sunshine streams, per-display `gpus` values take precedence;
+the explicit one-shot `--gpu` role overrides the set-wide `gpu` value, then
+configured display roles apply. For the KWin compositor, explicit `--gpu`
+overrides the profile's `plasma_gpu`, then `PLASMA_GPU_DEFAULT` applies. An
+explicit per-display role in an add clause overrides the stream role for that
+display. Availability and installed helper policy are checked before lifecycle
+changes.
 
 `--plasma-only` applies to `start` or `restart` on the scope backend and omits
 Sunshine. It cannot be combined with a selected display set. `--verbose` can
@@ -156,7 +163,10 @@ placed before or after the lifecycle verb.
 | `plasmactl bootstrap plan|install|configure` | Use `plasmactl bootstrap --help` for installer options; install/configure create user assets and never configure getty auto-login. |
 
 `--fix` is a narrow repair flag, not a general reset. If doctor reports no
-session for the configured TTY, look at logind and getty first. If the host
+session for the configured TTY, inspect the getty journal and establish the
+local getty/PAM login first. `--fix` does not restart getty because that can
+terminate the current local TTY session, and authentication policy is
+host-specific. The login-shell hook runs only after login succeeds. If the host
 uses interactive login, log in on that TTY; for unattended boot, configure the
 reviewed per-TTY auto-login and login-shell hook described in
 [INSTALLATION.md](INSTALLATION.md#boot-recovery). A failed unit with a live
@@ -181,10 +191,11 @@ do not enable it on a remote/network console.
 `doctor` is diagnostic. `doctor --fix` can remove a structurally valid scope
 record from a previous boot and clear eligible failed Plasma unit state when
 no managed execution is active. It cannot create a logind session, configure
-getty/PAM, repair a missing login-shell hook, activate an absent physical seat,
-or prove GPU access and video capture. If doctor reports no session for the
-configured TTY, check getty's auto-login configuration and the account's login
-shell hook; then run `plasmactl doctor` again.
+getty/PAM, restart getty, repair a missing login-shell hook, activate an absent
+physical seat, or prove GPU access and video capture. If doctor reports no
+session for the configured TTY, inspect `journalctl -b -u getty@<TTY_NAME>.service`,
+repair the getty/PAM login and rerun doctor. Once the local login exists, the
+autostart hook can start the last successful profile.
 
 ## Validation and common rejection cases
 

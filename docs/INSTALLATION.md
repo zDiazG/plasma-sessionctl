@@ -66,9 +66,12 @@ The managed runtime needs a real logind session on its configured physical TTY.
 A plain `getty@tty2` waits for a person to enter credentials. After a power loss
 or reboot without getty auto-login, no `tty2` logind session exists until that
 login occurs, so `plasmactl start` from SSH correctly refuses to launch KWin
-without a seat session. `doctor --fix` cannot create this session: it can only
-clear a validated prior-boot state record and eligible failed Plasma unit
-markers.
+without a seat session. `doctor --fix` cannot create a PAM/logind session: it
+clears a validated prior-boot state record and eligible failed Plasma unit
+markers. It does not restart getty because that can terminate the current local
+TTY session and the login mechanism is host-specific. When the session is
+missing, inspect `journalctl -b -u getty@tty2.service` and repair the local
+getty/PAM login; the `plasmactl autostart` hook runs after that login succeeds.
 
 For unattended recovery, configure auto-login only on the intended local TTY
 and call `plasmactl autostart` from that account's login shell. This changes the

@@ -15,6 +15,7 @@ _display_sets_validate_file() {
         (.displays|type)=="array" and all(.displays[]; type=="string" and test("^(main|[1-4])$")) and
         ((.displays|unique|length)==(.displays|length)) and
         ((has("gpu")|not) or (.gpu=="igpu" or .gpu=="dgpu" or .gpu=="auto")) and
+        ((has("plasma_gpu")|not) or (.plasma_gpu=="igpu" or .plasma_gpu=="dgpu" or .plasma_gpu=="auto")) and
         ((has("gpus")|not) or ((.gpus|type)=="object" and all(.gpus|to_entries[]; (.key|test("^(main|[1-4])$")) and (.value=="igpu" or .value=="dgpu" or .value=="auto"))))
       ) and ([.[].id]|unique|length)==length
     ' "${file}" >/dev/null 2>&1 || {
@@ -41,6 +42,8 @@ _display_sets_lookup() {
     PLASMACTL_ACTIVATION_DISPLAYS_JSON="$(jq -c '.displays' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
     PLASMACTL_ACTIVATION_GPU="$(jq -r '.gpu // empty' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
     [[ "${PLASMACTL_ACTIVATION_GPU}" == auto ]] && PLASMACTL_ACTIVATION_GPU=''
+    PLASMACTL_ACTIVATION_PLASMA_GPU="$(jq -r '.plasma_gpu // empty' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
+    [[ "${PLASMACTL_ACTIVATION_PLASMA_GPU}" == auto ]] && PLASMACTL_ACTIVATION_PLASMA_GPU=''
     PLASMACTL_ACTIVATION_GPUS_JSON="$(jq -c '.gpus // {} | with_entries(select(.value != "auto"))' <<<"${PLASMACTL_DISPLAY_SET_JSON}")"
     [[ "$(jq '.displays|length' <<<"${PLASMACTL_DISPLAY_SET_JSON}")" -gt 0 ]] || { echo "[plasmactl] ERROR: Display set has no selected streams: ${query}" >&2; return 2; }
     PLASMACTL_DISPLAY_SET_SELECTED=true
@@ -63,8 +66,8 @@ _display_sets_normalize_selectors() {
     local token verb='' profile='' profile_explicit=false selector_kind='' selector_value='' mode='' n i explicit_gpu='' gpu_set=false
     local -a _parts=()
     PLASMACTL_DISPLAY_SET_JSON=''; PLASMACTL_DISPLAY_SET_ID=''; PLASMACTL_DISPLAY_SET_TITLE=''; PLASMACTL_DISPLAY_SET_SELECTED=false
-    PLASMACTL_ACTIVATION_DISPLAYS_JSON=''; PLASMACTL_ACTIVATION_GPU=''; PLASMACTL_ACTIVATION_GPUS_JSON='{}'
-    PLASMACTL_ACTIVATION_TARGETED=false; PLASMACTL_PROFILE_FULL_SELECTION=false; PLASMACTL_PROFILE_GPU_UPDATE=''
+    PLASMACTL_ACTIVATION_DISPLAYS_JSON=''; PLASMACTL_ACTIVATION_GPU=''; PLASMACTL_ACTIVATION_PLASMA_GPU=''; PLASMACTL_ACTIVATION_GPUS_JSON='{}'
+    PLASMACTL_ACTIVATION_TARGETED=false; PLASMACTL_PROFILE_FULL_SELECTION=false; PLASMACTL_PROFILE_GPU_UPDATE=''; PLASMACTL_PROFILE_GRAPHICS_UPDATE=''
     ((${#in[@]})) || { DISPLAY_SET_NORMALIZED_ARGS=(); return 0; }
 
     # Keep legacy display management commands out of selector interpretation.
@@ -96,6 +99,15 @@ _display_sets_normalize_selectors() {
         _display_sets_lookup "${profile}" || return $?
         PLASMACTL_PROFILE_GPU_UPDATE="${out[1]}"
         DISPLAY_SET_NORMALIZED_ARGS=(profile "${PLASMACTL_DISPLAY_SET_ID}" gpu "${out[1]}")
+        return 0
+    fi
+
+    if [[ "${selector_kind}" == profile && "${out[0]:-}" == graphics ]]; then
+        [[ ${#out[@]} -eq 2 && "${out[1]}" =~ ^(igpu|dgpu|auto)$ ]] || { echo 'ERROR: profile NAME graphics expects igpu, dgpu, or auto' >&2; return 2; }
+        [[ "${PLASMACTL_DISPLAY_SET_SELECTED}" == false ]] || { echo 'ERROR: profile graphics setter cannot be combined with a stored profile selector' >&2; return 2; }
+        _display_sets_lookup "${profile}" || return $?
+        PLASMACTL_PROFILE_GRAPHICS_UPDATE="${out[1]}"
+        DISPLAY_SET_NORMALIZED_ARGS=(profile "${PLASMACTL_DISPLAY_SET_ID}" graphics "${out[1]}")
         return 0
     fi
 

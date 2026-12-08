@@ -11,6 +11,8 @@ PLASMA_SESSION_BACKEND=systemd-scope
 PLASMA_ONLY=false
 DISPLAY_RESOLUTION=1920x1080
 SCOPE_STATE_FILE="${TEST_HOME}/scope-state.json"
+PLASMACTL_DISPLAY_SETS_FILE="${TEST_HOME}/display-sets.json"
+printf '[{"id":"desk","title":"Desk","displays":["main"],"gpu":"dgpu"}]\n' >"${PLASMACTL_DISPLAY_SETS_FILE}"
 
 fixture_source="${TEST_HOME}/plasmactl-functions"
 sed -e '/^case "${1:-}" in$/,$d' -e "s|^PLASMACTL_ROOT=.*|PLASMACTL_ROOT=\"${PLASMACTL_REPO_ROOT}\"|" "${PLASMACTL_REPO_ROOT}/plasmactl" >"${fixture_source}"
@@ -24,6 +26,9 @@ PLASMACTL_DISPLAY_SET_LAST_FILE="${TEST_HOME}/last-used"
 DISPLAY_RESOLUTION=1920x1080
 SCOPE_STATE_FILE="${TEST_HOME}/scope-state.json"
 acquire_lock() { :; }
+fixture_kms_ok=true
+resolve_plasma_drm_device() { printf 'plasma_role=%s\n' "$(_effective_gpu_role)" >>"${TEST_HOME}/preflight"; }
+_require_kms_output_ready() { [[ "${fixture_kms_ok}" == true ]]; }
 _display_gpu_role() { printf 'igpu\n'; }
 _sunshine_resolve_role() { printf '%s\n' "${1:-auto}"; }
 _scope_sunshine_helper() { [[ "$*" == check* ]]; }
@@ -36,6 +41,31 @@ cmd_start() { return 99; }
 display_set_record_success() { printf '%s\n' "${PLASMACTL_DISPLAY_SET_ID}" >"${PLASMACTL_DISPLAY_SET_LAST_FILE}"; }
 _scope_stop() { printf 'stop\n' >>"${TEST_HOME}/calls"; }
 err() { printf '%s\n' "$*" >>"${TEST_HOME}/errors"; }
+
+PLASMACTL_DISPLAY_SET_ID=desk
+PLASMACTL_PROFILE_GRAPHICS_UPDATE=dgpu
+_cmd_profile_gpu || fail 'profile graphics update failed'
+[[ "$(jq -r '.[0].plasma_gpu' "${PLASMACTL_DISPLAY_SETS_FILE}")" == dgpu ]] || fail 'profile graphics role was not persisted'
+PLASMACTL_PROFILE_GRAPHICS_UPDATE=''
+
+# A KMS failure must be found before a full profile restart stops the current run.
+: >"${TEST_HOME}/calls"
+printf '{"run":"existing"}\n' >"${SCOPE_STATE_FILE}"
+PLASMACTL_PROFILE_FULL_SELECTION=true
+PLASMACTL_ACTIVATION_PLASMA_GPU=dgpu
+PLASMA_GPU_OVERRIDE=''
+fixture_kms_ok=false
+if _cmd_activation_dispatch restart; then fail 'restart accepted a disconnected KMS target'; fi
+! grep -Fxq stop "${TEST_HOME}/calls" || fail 'restart stopped the current execution before the KMS preflight failed'
+grep -Fq 'plasma_role=dgpu' "${TEST_HOME}/preflight" || fail 'profile compositor GPU was not used for KMS preflight'
+PLASMA_GPU_OVERRIDE=igpu
+if _cmd_activation_dispatch restart; then fail 'restart accepted a disconnected overridden KMS target'; fi
+grep -Fq 'plasma_role=igpu' "${TEST_HOME}/preflight" || fail 'explicit GPU option did not override the profile compositor role'
+fixture_kms_ok=true
+PLASMACTL_PROFILE_FULL_SELECTION=false
+PLASMACTL_ACTIVATION_PLASMA_GPU=''
+PLASMA_GPU_OVERRIDE=''
+rm -f "${SCOPE_STATE_FILE}"
 
 : >"${TEST_HOME}/calls"
 rm -f "${SCOPE_STATE_FILE}" "${PLASMACTL_DISPLAY_SET_LAST_FILE}"

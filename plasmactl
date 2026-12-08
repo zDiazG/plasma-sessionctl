@@ -3862,6 +3862,10 @@ cmd_restart() {
     # Stop uses the manifest, while --plasma-only is meaningful only on start.
     # Temporary display GPU choices survive a restart, not a stop and start.
     local carry=""
+    if [[ "${PLASMA_SESSION_BACKEND}" == systemd-scope ]]; then
+        resolve_plasma_drm_device || return 1
+        _require_kms_output_ready || return 1
+    fi
     [[ -f "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]] &&
         carry="$(jq -c '.display_gpu // empty' "${SCOPE_STATE_FILE}" 2>/dev/null || true)"
     "$0" "${args[@]}" stop || return $?
@@ -3889,6 +3893,7 @@ _activation_stream_stop() {
 _cmd_activation_dispatch() {
     local verb="$1" displays="${PLASMACTL_ACTIVATION_DISPLAYS_JSON:-}"
     local plan role target resolution fresh=false
+    local PLASMA_GPU_OVERRIDE="${PLASMA_GPU_OVERRIDE:-${PLASMACTL_ACTIVATION_PLASMA_GPU:-}}"
     local -a targets=()
     local -A roles=() resolutions=()
     if [[ "${PLASMA_ONLY}" == true && -n "${displays}" ]]; then
@@ -3915,6 +3920,14 @@ _cmd_activation_dispatch() {
             fi
         done
         return 0
+    fi
+
+    # Resolve the compositor's KMS target before a full profile restart stops
+    # the existing execution. Stream GPU roles are a separate profile choice.
+    if [[ ( ! -e "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ) ||
+          "${PLASMACTL_PROFILE_FULL_SELECTION}" == true ]]; then
+        resolve_plasma_drm_device || return 1
+        _require_kms_output_ready || return 1
     fi
 
     # Resolve every device before stopping a working execution.
@@ -3968,15 +3981,22 @@ _cmd_activation_dispatch() {
 }
 
 _cmd_profile_gpu() {
-    local file tmp
-    [[ -n "${PLASMACTL_PROFILE_GPU_UPDATE}" ]] || return 2
+    local file tmp field value
+    if [[ -n "${PLASMACTL_PROFILE_GRAPHICS_UPDATE:-}" ]]; then
+        field=plasma_gpu
+        value="${PLASMACTL_PROFILE_GRAPHICS_UPDATE}"
+    else
+        field=gpu
+        value="${PLASMACTL_PROFILE_GPU_UPDATE:-}"
+    fi
+    [[ -n "${value}" ]] || return 2
     acquire_lock || return 1
     file="$(_display_sets_file)"
     [[ -f "${file}" && ! -L "${file}" ]] || return 1
     _display_sets_validate_file "${file}" || return $?
     tmp="$(mktemp "${file}.XXXXXX")" || return 1
-    if ! jq -e --arg id "${PLASMACTL_DISPLAY_SET_ID}" --arg gpu "${PLASMACTL_PROFILE_GPU_UPDATE}" '
-        if any(.[]; .id == $id) then map(if .id == $id then .gpu = $gpu else . end)
+    if ! jq -e --arg id "${PLASMACTL_DISPLAY_SET_ID}" --arg field "${field}" --arg gpu "${value}" '
+        if any(.[]; .id == $id) then map(if .id == $id then .[$field] = $gpu else . end)
         else error("display set was removed") end
     ' "${file}" >"${tmp}" || ! chmod --reference="${file}" "${tmp}" || ! mv -f -- "${tmp}" "${file}"; then
         rm -f -- "${tmp}"
@@ -4172,7 +4192,8 @@ cmd_doctor() {
         check_tty_active && _pass "${TTY_NAME} is active on seat0" || _warn "${TTY_NAME} is not active now (active VT=$(get_active_tty_name))"
     else
         _fail "no ${TTY_NAME} session in loginctl"; ((failures += 1))
-        _warn "getty cannot create a loginctl session without an interactive or configured automatic login; verify getty auto-login and the user's login-shell hook, then rerun doctor"
+        _warn "plasmactl --fix cannot create a loginctl/PAM session or restart getty; inspect 'journalctl -b -u getty@${TTY_NAME}.service' and establish the local login first"
+        _info "The configured plasmactl autostart hook runs from that local login; SSH cannot substitute for it"
     fi
     echo ""
 
@@ -4921,7 +4942,7 @@ Commands:
   restart         Stop and start; accepts the same target/profile and stream-set options
   main            Alias for start main; also: main start|restart|stop
   display         Extra streams: display N start|restart|stop; display add/remove still manage outputs
-  profile         Named stream set: profile NAME start|restart|stop; profile NAME gpu ROLE
+  profile         Named set: profile NAME start|restart|stop; gpu selects stream role, graphics selects KWin role
   status          Inspect managed execution state; does not prove Moonlight capture
   doctor          Diagnose prerequisites; --fix repairs only validated safe stale state
   detect-gpu      Show DRM device map and selected target
@@ -4955,7 +4976,7 @@ Display-set syntax (systemd-scope backend):
   plasmactl stop [--profile NAME|ID | main | display N]
   plasmactl profile NAME [start|restart|stop] [display add N[,N...]] [display remove N[,N...]]
   plasmactl main [start|restart|stop] | plasmactl display N [start|restart|stop]
-  plasmactl display gpu N igpu|dgpu|toggle | plasmactl profile NAME gpu igpu|dgpu|auto
+  plasmactl display gpu N igpu|dgpu|toggle | plasmactl profile NAME gpu|graphics igpu|dgpu|auto
 
 Options can appear before or after lifecycle clauses. Profile names and IDs are
 case-sensitive and must resolve to exactly one configured display set. Start
@@ -5038,7 +5059,7 @@ _validate_cli_arguments() {
     fi
     case "${command}" in
         profile)
-            [[ -n "${PLASMACTL_PROFILE_GPU_UPDATE:-}" ]] || return 2
+            [[ -n "${PLASMACTL_PROFILE_GPU_UPDATE:-}" || -n "${PLASMACTL_PROFILE_GRAPHICS_UPDATE:-}" ]] || return 2
             ;;
         display)
             [[ "${count}" -ge 2 && "${count}" -le 4 ]] || { echo "ERROR: display needs an action: ${DISPLAY_USAGE}" >&2; return 2; }

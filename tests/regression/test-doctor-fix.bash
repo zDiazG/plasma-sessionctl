@@ -105,7 +105,9 @@ fixture_tty_session=false
 doctor_status=0
 cmd_doctor >"${TEST_HOME}/doctor-no-login-output" 2>&1 || doctor_status=$?
 [[ "${doctor_status}" == 1 ]] || fail 'doctor did not keep the missing login as a failed prerequisite'
-grep -Fq 'cannot create a loginctl session' "${TEST_HOME}/doctor-no-login-output" ||
+grep -Fq 'cannot create a loginctl/PAM session or restart getty' "${TEST_HOME}/doctor-no-login-output" ||
     fail 'doctor did not explain why --fix cannot create a local login'
+grep -Fq "journalctl -b -u getty@tty2.service" "${TEST_HOME}/doctor-no-login-output" ||
+    fail 'doctor did not give the next diagnostic for a missing local login'
 
 printf 'PASS: doctor repairs only stale failed Plasma unit state\n'

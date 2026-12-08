@@ -10,7 +10,7 @@ PLASMACTL_DISPLAY_SET_LAST_FILE="${TEST_HOME}/state/last"
 source "${BASH_SOURCE[0]%/*}/../../libexec/plasmactl-display-sets"
 cat >"${PLASMACTL_DISPLAY_SETS_FILE}" <<'JSON'
 [
-  {"id":"desk","title":"Desk","displays":["main","1","2"],"gpu":"igpu","gpus":{"2":"dgpu","3":"auto"}},
+  {"id":"desk","title":"Desk","displays":["main","1","2"],"gpu":"igpu","plasma_gpu":"dgpu","gpus":{"2":"dgpu","3":"auto"}},
   {"id":"tv","title":"Television","displays":["main","4"]},
   {"id":"Desk","title":"Collision","displays":["main"]}
 ]
@@ -26,6 +26,9 @@ expect_args start
 ok profile desk restart
 expect_args restart
 [[ "$PLASMACTL_ACTIVATION_GPU" == igpu && "$PLASMACTL_ACTIVATION_GPUS_JSON" == '{"2":"dgpu"}' ]] || fail 'profile GPU defaults/auto inheritance differ'
+[[ "$PLASMACTL_ACTIVATION_PLASMA_GPU" == dgpu ]] || fail 'profile KWin GPU default was not resolved'
+ok profile desk graphics auto
+[[ "${DISPLAY_SET_NORMALIZED_ARGS[*]}" == 'profile desk graphics auto' && "${PLASMACTL_PROFILE_GRAPHICS_UPDATE}" == auto ]] || fail 'profile graphics setter grammar differs'
 ok main start --verbose
 [[ "${DISPLAY_SET_NORMALIZED_ARGS[*]}" == 'start --verbose' && "$PLASMACTL_ACTIVATION_TARGETED" == true && "$PLASMACTL_ACTIVATION_DISPLAYS_JSON" == '["main"]' ]] || fail 'main selector normalization differs'
 ok display 3 stop
@@ -49,6 +52,9 @@ _display_sets_record_success || fail 'last-used profile write failed'
 ok start
 expect_args start
 [[ "$PLASMACTL_DISPLAY_SET_ID" == desk ]] || fail 'last profile not selected on bare start'
+ok autostart
+expect_args start
+[[ "${PLASMACTL_AUTOBOOT_START}" == true && "${PLASMACTL_DISPLAY_SET_ID}" == desk && "${PLASMACTL_ACTIVATION_PLASMA_GPU}" == dgpu ]] || fail 'autostart did not resolve the last-used profile and compositor GPU'
 ok restart
 [[ "$PLASMACTL_DISPLAY_SET_ID" == desk ]] || fail 'last profile not selected on bare restart'
 ok
@@ -104,6 +110,8 @@ bad start --remove-display 1:dgpu
 bad main launch
 bad profile desk gpu bad
 bad profile desk gpu igpu extra
+bad profile desk graphics bad
+bad profile desk graphics dgpu extra
 bad profile missing start
 bad profile Desk start
 

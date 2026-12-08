@@ -138,7 +138,8 @@ plasmactl bootstrap configure   # Create absent configuration/assets only
 plasmactl start                 # Start using the configured backend and Sunshine setting
 plasmactl start --profile desk  # Start a named display set
 plasmactl restart --profile desk --remove-display 2  # Change this activation only
-plasmactl profile desk gpu dgpu # Save a default GPU role for that set
+plasmactl profile desk gpu dgpu       # Save the default Sunshine stream GPU
+plasmactl profile desk graphics dgpu  # Save the KWin compositor GPU
 plasmactl autostart             # Idempotent boot hook for the configured local TTY
 plasmactl --igpu start          # Select the integrated GPU role
 plasmactl --dgpu start          # Select the discrete GPU role
@@ -161,22 +162,26 @@ plasmactl debug                 # Print detailed runtime environment diagnostics
 ```
 
 Profiles group `main` and extra stream slots without changing the per-display
-management commands. A successful profile activation becomes the default for a
-later bare `start` or `restart`; `--add-display` and `--remove-display` affect
-that invocation without editing the stored profile. Stop can target the full
-execution, a profile, `main`, or one stream with `stop profile NAME`, `stop
-main`, or `stop display N`. See the [command reference](docs/COMMANDS.md) for
+management commands. A profile can select the KWin compositor role separately
+from the Sunshine stream roles. A successful profile activation becomes the
+default for a later bare `start` or `restart`; `--add-display` and
+`--remove-display` affect that invocation without editing the stored profile.
+Stop can target the full execution, a profile, `main`, or one stream with
+`stop profile NAME`, `stop main`, or `stop display N`. See the
+[command reference](docs/COMMANDS.md) for
 accepted aliases, option order and edge cases.
 
 `doctor` reports the state of the managed Plasma session units and returns
 nonzero when a critical check fails. `doctor --fix` removes a validated scope
 record from an earlier boot and clears eligible failed Plasma unit state when
 no managed execution or active desktop remains. It does not configure getty or
-PAM, create a logind login, or repair a missing login-shell hook. If it reports
-no session for the configured TTY, check the TTY's getty auto-login and the
-account's login-shell hook; a plain getty waiting for credentials cannot be
-repaired by clearing failed Plasma units. Automatic boot recovery requires
-both per-TTY auto-login and `plasmactl autostart` in the local login-shell hook.
+PAM, create a logind login, or restart getty. Restarting getty can terminate the
+current local TTY session, and the authentication policy belongs to the host.
+If it reports no session for the configured TTY, inspect that getty's journal
+and establish the local getty/PAM login; the `plasmactl autostart` hook runs
+only after login succeeds. Automatic boot
+recovery requires both per-TTY auto-login and `plasmactl autostart` in the local
+login-shell hook.
 Auto-login means physical access to that TTY grants the account session. See
 [installation and recovery](docs/INSTALLATION.md#boot-recovery).
 
