@@ -110,4 +110,15 @@ grep -Fq 'cannot create a loginctl/PAM session or restart getty' "${TEST_HOME}/d
 grep -Fq "journalctl -b -u getty@tty2.service" "${TEST_HOME}/doctor-no-login-output" ||
     fail 'doctor did not give the next diagnostic for a missing local login'
 
+printf '{"gpu":"/dev/null"}\n' >"${SCOPE_STATE_FILE}"
+_scope_load() { return 0; }
+resolve_plasma_drm_device() { TARGET_DRM_DEVICE=/dev/zero; return 0; }
+fixture_tty_session=true
+doctor_status=0
+cmd_doctor >"${TEST_HOME}/doctor-managed-gpu-output" 2>&1 || doctor_status=$?
+[[ "${doctor_status}" == 0 ]] || fail 'doctor rejected a valid managed execution GPU'
+grep -Fq 'Plasma target: /dev/null' "${TEST_HOME}/doctor-managed-gpu-output" ||
+    fail 'doctor reported the configured default instead of the managed execution GPU'
+rm -f -- "${SCOPE_STATE_FILE}"
+
 printf 'PASS: doctor repairs only stale failed Plasma unit state\n'

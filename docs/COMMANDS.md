@@ -140,7 +140,7 @@ placed before or after the lifecycle verb.
 
 | Command | Purpose and limits |
 | --- | --- |
-| `plasmactl doctor [--fix] [--verbose]` | Check binaries, TTY/login, DRM, Plasma units, tmux and Sunshine. `--fix` clears only validated prior-boot scope state and eligible failed Plasma unit markers. |
+| `plasmactl doctor [--fix] [--verbose]` | Check binaries, TTY/login, DRM, Plasma units, tmux and Sunshine. For a valid managed run, DRM reports its recorded compositor GPU. `--fix` clears only validated prior-boot scope state and eligible failed Plasma unit markers. |
 | `plasmactl session-check` | Check logind identity and user-systemd conflicts before a new scope execution; does not activate a TTY or prove DRM access. |
 | `plasmactl status` | Inspect the recorded managed execution; a ready process/listener does not prove capture or Moonlight input. |
 | `plasmactl detect-gpu` | Print the DRM card and driver map and the selected target. |

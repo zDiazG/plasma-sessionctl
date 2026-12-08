@@ -4178,8 +4178,15 @@ _doctor_clear_stale_scope_record() {
 
 cmd_doctor() {
     _LOG_CTX="doctor"
-    local failures=0 bin sid unit properties load state
-    resolve_plasma_drm_device >/dev/null 2>&1 || true
+    local failures=0 bin sid unit properties load state recorded_gpu=''
+    if [[ -f "${SCOPE_STATE_FILE}" && ! -L "${SCOPE_STATE_FILE}" ]] && _scope_load >/dev/null 2>&1; then
+        recorded_gpu="$(jq -r '.gpu // empty' "${SCOPE_STATE_FILE}" 2>/dev/null || true)"
+    fi
+    if [[ -n "${recorded_gpu}" && -e "${recorded_gpu}" ]]; then
+        TARGET_DRM_DEVICE="${recorded_gpu}"
+    else
+        resolve_plasma_drm_device >/dev/null 2>&1 || true
+    fi
 
     echo ""
     printf '\033[1mplasmactl doctor v%s\033[0m\n' "${VERSION}"
